@@ -19,6 +19,7 @@ import json
 import math
 import uuid
 import logging
+import threading
 from datetime import datetime, date, time as dt_time, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
@@ -67,7 +68,7 @@ class PaperTradeDaemon:
         # Configuration (synchronized with Config Cogwheel modal)
         self.strategy = "dual_xgboost_macro"
 
-        # Dual-Fund Segregated Capital Architecture (ICICI Direct style separate accounts)
+        # Dual/Triple-Fund Segregated Capital Architecture (Separate Index, MCX & Gold Ledgers)
         self.equity_initial_capital = 20000.0
         self.equity_capital = 20000.0
         self.equity_blocked_capital = 0.0
@@ -78,23 +79,61 @@ class PaperTradeDaemon:
         self.commodity_blocked_capital = 0.0
         self.commodity_available_capital = 50000.0
 
+        self.gold_initial_capital = 50000.0
+        self.gold_capital = 50000.0
+        self.gold_blocked_capital = 0.0
+        self.gold_available_capital = 50000.0
+
         # Cooldown trackers (15-min cooldown between exits and entries)
         self.last_crude_exit_time: Optional[datetime] = None
         self.last_equity_exit_time: Optional[datetime] = None
+        self.last_gold_exit_time: Optional[datetime] = None
 
         self.symbol = "NIFTY"
-        self.max_trades_per_day = 8
-        self.max_trades_index = 4
-        self.max_trades_commodity = 4
-        # Dynamic Commodity Risk & Trade Sizing Rules (Profitable = ∞ | 2-Loss = 2.5h Pause | 3-Loss = Stop)
+        self.max_trades_per_day = 0  # 0 = Infinite / unlimited trades per day
+        self.max_trades_index = 0    # 0 = Infinite / unlimited trades per day
+        self.max_trades_commodity = 0  # 0 = Infinite / unlimited trades per day
+        self.max_trades_gold = 0     # 0 = Infinite / unlimited trades per day
+
+        # Per-Segment Trading Toggles & Independent Configurations
+        # Gold trading is OFF by default ("No trading on Gold") while feeds & option-chain collection run.
+        self.equity_trading_enabled: bool = True
+        self.commodity_trading_enabled: bool = True
+        self.gold_trading_enabled: bool = False
+
+        self.equity_strategy: str = "dual_xgboost_macro"
+        self.commodity_strategy: str = "dual_xgboost_macro"
+        self.gold_strategy: str = "dual_xgboost_macro"
+
+        self.equity_blocked_time_slots = [["09:15", "10:05"]]
+        self.commodity_blocked_time_slots = [["09:15", "10:05"]]
+        self.gold_blocked_time_slots: List[List[str]] = []
+
+        # Dynamic Index Risk & Trade Sizing Rules (Profitable = ∞ | 2-Loss = Pause | 3-Loss = Stop)
+        self.index_dynamic_trade_limit: bool = True
+        self.index_pause_hours: float = 2.0  # Configurable lockdown period (e.g. 2.0h or 2.5h)
+        self.index_loss_streak_pause: int = 2
+        self.index_loss_streak_stop: int = 3
+
+        # Dynamic Commodity Risk & Trade Sizing Rules (Profitable = ∞ | 2-Loss = Pause | 3-Loss = Stop)
         self.commodity_dynamic_trade_limit: bool = True
-        self.commodity_pause_hours: float = 2.5
+        self.commodity_pause_hours: float = 2.5  # Configurable lockdown period (e.g. 2.5h or 3.0h)
         self.commodity_loss_streak_pause: int = 2
         self.commodity_loss_streak_stop: int = 3
+
+        # Dynamic Bullion/Gold Risk & Trade Sizing Rules (standby until Gold trading is enabled)
+        self.gold_dynamic_trade_limit: bool = True
+        self.gold_pause_hours: float = 2.0
+        self.gold_loss_streak_pause: int = 2
+        self.gold_loss_streak_stop: int = 3
+
+        self.index_pause_reset_at: Optional[str] = None
+        self.commodity_pause_reset_at: Optional[str] = None
+        self.gold_pause_reset_at: Optional[str] = None
         self.blocked_time_slots = [["09:15", "10:05"]]
         self.risk_pct = 0.07  # 7% compounding risk per trade
         self.sl_pct = 0.30    # 30% Stop Loss
-        self.tgt_pct = 0.50   # 50% Profit Target
+        self.tgt_pct = 0.35   # 35% Profit Target (calibrated 1:1.17 R:R for intraday options)
 
         # Real-time state
         self.is_running = True
@@ -108,6 +147,7 @@ class PaperTradeDaemon:
         self.prev_tick_price: float = 24347.35
         self.forming_bars: Dict[str, Dict[str, Any]] = {}
         self.bar_history: Dict[str, List[Dict[str, Any]]] = {}
+        self._bar_lock = threading.Lock()
 
         # Real-time Indices Statistics (NIFTY 50, NIFTY-I, BANKNIFTY, SENSEX)
         self.indices: Dict[str, Dict[str, Any]] = {
@@ -126,6 +166,12 @@ class PaperTradeDaemon:
                 "low": 24296.30,
                 "open": 24378.05,
                 "prev_close": 23960.60,
+                "ml_score": 0.50,
+                "ml_pct": "50%",
+                "ml_direction": "SCANNING",
+                "ml_setup": "Dual XGBoost Scanning",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             },
             "NIFTY-I": {
@@ -145,6 +191,12 @@ class PaperTradeDaemon:
                 "prev_close": 23970.70,
                 "oi": 13602355,
                 "volume": 1195870,
+                "ml_score": 0.50,
+                "ml_pct": "50%",
+                "ml_direction": "SCANNING",
+                "ml_setup": "Dual XGBoost Scanning",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             },
             "BANKNIFTY": {
@@ -162,6 +214,12 @@ class PaperTradeDaemon:
                 "low": 51900.00,
                 "open": 52000.00,
                 "prev_close": 51650.00,
+                "ml_score": None,
+                "ml_pct": None,
+                "ml_direction": None,
+                "ml_setup": "Feed Only",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             },
             "SENSEX": {
@@ -179,6 +237,12 @@ class PaperTradeDaemon:
                 "low": 78520.56,
                 "open": 78910.94,
                 "prev_close": 77301.40,
+                "ml_score": 0.50,
+                "ml_pct": "50%",
+                "ml_direction": "SCANNING",
+                "ml_setup": "BSE Macro Scanning",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             },
             "CRUDEOIL": {
@@ -196,6 +260,12 @@ class PaperTradeDaemon:
                 "low": 8191.00,
                 "open": 8219.00,
                 "prev_close": 8364.00,
+                "ml_score": 0.50,
+                "ml_pct": "50%",
+                "ml_direction": "SCANNING",
+                "ml_setup": "MCX Trend Scanning",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             },
             "NATURALGAS": {
@@ -213,6 +283,35 @@ class PaperTradeDaemon:
                 "low": 277.50,
                 "open": 280.05,
                 "prev_close": 280.05,
+                "ml_score": None,
+                "ml_pct": None,
+                "ml_direction": None,
+                "ml_setup": "Feed Only",
+                "ml_threshold": "65%",
+                "is_armed_signal": False,
+                "updated_at": datetime.now().isoformat()
+            },
+            "GOLD": {
+                "name": "Gold (Near Fut)",
+                "symbol": "GOLD",
+                "segment": "MCX Bullion",
+                "badge": "BULLION",
+                "ltp": 135900.0,
+                "atm_strike": 135900,
+                "strike_step": 100,
+                "change_pts": 0.0,
+                "change_pct": 0.0,
+                "trend": "UP",
+                "high": 136000.0,
+                "low": 135800.0,
+                "open": 135900.0,
+                "prev_close": 135900.0,
+                "ml_score": 0.50,
+                "ml_pct": "50%",
+                "ml_direction": "SCANNING",
+                "ml_setup": "Bullion Macro Scanning",
+                "ml_threshold": "60%",
+                "is_armed_signal": False,
                 "updated_at": datetime.now().isoformat()
             }
         }
@@ -230,9 +329,13 @@ class PaperTradeDaemon:
         self.load_state()
         self.bootstrap_bars_from_db()
 
+    def _include_gold_in_active_pool(self) -> bool:
+        return bool(self.gold_trading_enabled or self.gold_blocked_capital > 0)
+
     @property
     def capital(self) -> float:
-        return round(self.equity_capital + self.commodity_capital, 2)
+        g = self.gold_capital if self._include_gold_in_active_pool() else 0.0
+        return round(self.equity_capital + self.commodity_capital + g, 2)
 
     @capital.setter
     def capital(self, val: float):
@@ -240,7 +343,8 @@ class PaperTradeDaemon:
 
     @property
     def initial_capital(self) -> float:
-        return round(self.equity_initial_capital + self.commodity_initial_capital, 2)
+        g = self.gold_initial_capital if self._include_gold_in_active_pool() else 0.0
+        return round(self.equity_initial_capital + self.commodity_initial_capital + g, 2)
 
     @initial_capital.setter
     def initial_capital(self, val: float):
@@ -248,7 +352,8 @@ class PaperTradeDaemon:
 
     @property
     def blocked_capital(self) -> float:
-        return round(self.equity_blocked_capital + self.commodity_blocked_capital, 2)
+        g = self.gold_blocked_capital if self._include_gold_in_active_pool() else 0.0
+        return round(self.equity_blocked_capital + self.commodity_blocked_capital + g, 2)
 
     @blocked_capital.setter
     def blocked_capital(self, val: float):
@@ -256,7 +361,8 @@ class PaperTradeDaemon:
 
     @property
     def available_capital(self) -> float:
-        return round(self.equity_available_capital + self.commodity_available_capital, 2)
+        g = self.gold_available_capital if self._include_gold_in_active_pool() else 0.0
+        return round(self.equity_available_capital + self.commodity_available_capital + g, 2)
 
     @available_capital.setter
     def available_capital(self, val: float):
@@ -264,13 +370,15 @@ class PaperTradeDaemon:
 
     @property
     def active_trade(self) -> Optional[Dict[str, Any]]:
-        """Returns the primary active trade (equity preferred if both active, else commodity)."""
+        """Returns the primary active trade (equity preferred if both active, else commodity/gold)."""
         if not hasattr(self, "active_trades") or not self.active_trades:
             return getattr(self, "_active_trade", None)
         if "equity" in self.active_trades:
             return self.active_trades["equity"]
         if "commodity" in self.active_trades:
             return self.active_trades["commodity"]
+        if "gold" in self.active_trades:
+            return self.active_trades["gold"]
         return list(self.active_trades.values())[0]
 
     @active_trade.setter
@@ -281,19 +389,40 @@ class PaperTradeDaemon:
         if val is None:
             self.active_trades.clear()
         else:
-            seg = "commodity" if self._is_commodity_trade(val) else "equity"
+            seg = self._trade_segment_key(val)
             self.active_trades[seg] = val
 
-    def _is_commodity_trade(self, t: Optional[Dict[str, Any]]) -> bool:
-        """Determines if a trade belongs to the MCX Commodity fund ledger."""
+    def _is_gold_trade(self, t: Optional[Dict[str, Any]]) -> bool:
+        """Determines if a trade belongs to the segregated Bullion / Gold ledger."""
         if not t:
             return False
-        comm_symbols = ("CRUDEOIL", "NATURALGAS", "GOLD", "GOLDM", "SILVER", "SILVERM")
+        gold_symbols = ("GOLD", "GOLDM", "SILVER", "SILVERM")
+        return (
+            t.get("segment") == "MCX Bullion"
+            or str(t.get("symbol") or "").upper() in gold_symbols
+            or any(s in str(t.get("contract", "")).upper() for s in ("GOLD", "SILVER"))
+        )
+
+    def _is_commodity_trade(self, t: Optional[Dict[str, Any]]) -> bool:
+        """Determines if a trade belongs to the MCX Commodity (Crude/Gas) ledger."""
+        if not t or self._is_gold_trade(t):
+            return False
+        comm_symbols = ("CRUDEOIL", "NATURALGAS")
         return (
             t.get("segment") == "MCX Commodity"
-            or t.get("symbol") in comm_symbols
-            or any(s in str(t.get("contract", "")).upper() for s in ("CRUDE", "NATURALGAS", "GOLD", "SILVER"))
+            or str(t.get("symbol") or "").upper() in comm_symbols
+            or any(s in str(t.get("contract", "")).upper() for s in ("CRUDE", "NATURALGAS"))
         )
+
+    def _trade_segment_key(self, t: Optional[Dict[str, Any]]) -> str:
+        if self._is_gold_trade(t):
+            return "gold"
+        if self._is_commodity_trade(t):
+            return "commodity"
+        sym = str(t.get("symbol", "")).upper() if t else ""
+        if "SENSEX" in sym or "BSESEN" in sym or (t and t.get("segment") == "BSE Cash & F&O"):
+            return "sensex"
+        return "equity"
 
     def _load_crude_model(self):
         """Loads the specialized Crude Oil XGBoost macro model if present."""
@@ -312,14 +441,251 @@ class PaperTradeDaemon:
         """
         Returns (index_trades_count, commodity_trades_count, total_trades_count) for today.
         - Index Trades: NIFTY, BANKNIFTY, SENSEX Options and Equities.
-        - Commodity Trades: CRUDEOIL, NATURALGAS, GOLD, SILVER Futures and Options.
+        - Commodity Trades: CRUDEOIL, NATURALGAS Futures and Options.
+        (Gold trades are tracked independently in `gold_trades_count`.)
         """
         if not today_str:
             today_str = datetime.now().strftime("%Y-%m-%d")
         today_trades = [t for t in self.trade_history if t.get("date") == today_str]
         comm_count = sum(1 for t in today_trades if self._is_commodity_trade(t))
-        index_count = len(today_trades) - comm_count
+        gold_count = sum(1 for t in today_trades if self._is_gold_trade(t))
+        index_count = len(today_trades) - comm_count - gold_count
         return index_count, comm_count, len(today_trades)
+
+    def _parse_trade_exit_dt(self, t: Dict[str, Any], default_dt: datetime) -> datetime:
+        """Robustly extracts trade exit datetime for dynamic pause calculation."""
+        ex_dt_str = t.get("exit_datetime")
+        if ex_dt_str:
+            try:
+                return datetime.fromisoformat(ex_dt_str)
+            except Exception:
+                pass
+        ex_val = t.get("exit_time")
+        if isinstance(ex_val, datetime):
+            return ex_val
+        elif isinstance(ex_val, str) and ":" in ex_val:
+            try:
+                parts = [int(p) for p in ex_val.split(":")]
+                t_date = t.get("date")
+                base_dt = default_dt
+                if t_date:
+                    try:
+                        base_dt = datetime.strptime(t_date, "%Y-%m-%d")
+                    except Exception:
+                        pass
+                return base_dt.replace(
+                    hour=parts[0],
+                    minute=parts[1],
+                    second=parts[2] if len(parts) > 2 else 0,
+                    microsecond=0
+                )
+            except Exception:
+                pass
+        return default_dt
+
+    def reset_pause(self, segment: str = "all") -> Dict[str, Any]:
+        """
+        Manually resets the cooling pause and consecutive loss streak.
+        segment: 'commodity' | 'index' | 'all'
+        """
+        now = datetime.now()
+        now_iso = now.isoformat()
+        res = {}
+        seg_lower = (segment or "all").lower()
+        if seg_lower in ("commodity", "crude", "mcx", "all"):
+            self.commodity_pause_reset_at = now_iso
+            res["commodity"] = "Cooling pause and loss streak reset successfully"
+        if seg_lower in ("index", "equity", "stock", "nse", "nifty", "sensex", "bse", "all"):
+            self.index_pause_reset_at = now_iso
+            res["index"] = "Cooling pause and loss streak reset successfully"
+        self.save_state()
+        logger.info(f"⚡ [PAUSE RESET] Manual pause reset applied for segment='{segment}' at {now_iso}")
+        return res
+
+    def check_index_dynamic_trade_allowed(
+        self,
+        now: Optional[datetime] = None,
+        today_str: Optional[str] = None
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Evaluates dynamic index (NSE Equity / Options) trade rules independently from Commodity:
+        1. If the day is profitable (today index net P&L > 0) -> Unlimited index trades allowed.
+        2. If 2 or more trades consecutively result in loss -> Take lockdown pause (configurable: index_pause_hours), then try again.
+        3. If 3rd trade (or index_loss_streak_stop) also results in loss -> Stop index trading for the day.
+        4. Completely independent from MCX commodity trades and loss streaks.
+        """
+        if now is None:
+            now = datetime.now()
+        if today_str is None:
+            today_str = now.strftime("%Y-%m-%d")
+
+        today_trades = [t for t in self.trade_history if t.get("date") == today_str]
+        today_index_trades = [t for t in today_trades if not self._is_commodity_trade(t)]
+        idx_cnt = len(today_index_trades)
+
+        # Static fallback if dynamic is disabled
+        if not self.index_dynamic_trade_limit:
+            idx_cnt_all, comm_cnt_all, tot_cnt_all = self.get_today_trade_counts(today_str)
+            if self.max_trades_index > 0 and idx_cnt >= self.max_trades_index:
+                return False, f"Static index trade limit reached ({idx_cnt}/{self.max_trades_index})", {
+                    "dynamic_enabled": False,
+                    "allowed": False,
+                    "day_profitable": False,
+                    "today_index_net": 0.0,
+                    "today_index_count": idx_cnt,
+                    "consecutive_losses": 0,
+                    "is_paused": False,
+                    "pause_remaining_minutes": 0.0,
+                    "is_stopped_for_day": False,
+                    "status_label": f"STATIC CAP ({idx_cnt}/{self.max_trades_index})",
+                    "status_message": f"Static index trade cap of {self.max_trades_index} reached"
+                }
+            return True, "Static index trade allowed", {
+                "dynamic_enabled": False,
+                "allowed": True,
+                "day_profitable": False,
+                "today_index_net": 0.0,
+                "today_index_count": idx_cnt,
+                "consecutive_losses": 0,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": False,
+                "status_label": f"STATIC ({idx_cnt}/{self.max_trades_index})",
+                "status_message": "Within static index trade limit"
+            }
+
+        if idx_cnt == 0:
+            return True, "Allowed: First index trade of the day", {
+                "dynamic_enabled": True,
+                "allowed": True,
+                "day_profitable": False,
+                "today_index_net": 0.0,
+                "today_index_count": 0,
+                "consecutive_losses": 0,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": False,
+                "status_label": "DYNAMIC ACTIVE (0 trades)",
+                "status_message": "Ready for index entry"
+            }
+
+        today_index_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_index_trades), 2)
+        day_profitable = (today_index_net > 0)
+
+        # Count consecutive losses at the end of today's index trades (respecting manual pause reset)
+        consecutive_losses = 0
+        last_loss_exit_dt: Optional[datetime] = None
+        idx_reset_dt: Optional[datetime] = None
+        if self.index_pause_reset_at:
+            try:
+                idx_reset_dt = datetime.fromisoformat(self.index_pause_reset_at)
+            except Exception:
+                pass
+
+        for t in reversed(today_index_trades):
+            ex_dt = self._parse_trade_exit_dt(t, now)
+            if idx_reset_dt and ex_dt <= idx_reset_dt:
+                break
+            net_val = float(t.get("net", t.get("net_pnl", 0.0)))
+            if net_val <= 0:
+                consecutive_losses += 1
+                if last_loss_exit_dt is None:
+                    last_loss_exit_dt = ex_dt
+            else:
+                break
+
+        # Fallback to self.last_equity_exit_time if available and recent
+        if consecutive_losses > 0 and self.last_equity_exit_time and isinstance(self.last_equity_exit_time, datetime):
+            if last_loss_exit_dt is None or self.last_equity_exit_time > last_loss_exit_dt:
+                last_loss_exit_dt = self.last_equity_exit_time
+
+        # Rule 3: Stop for the day if loss streak threshold reached (default 3)
+        if consecutive_losses >= self.index_loss_streak_stop:
+            return False, f"🛑 Index trading stopped for today: {consecutive_losses} consecutive losses reached", {
+                "dynamic_enabled": True,
+                "allowed": False,
+                "day_profitable": day_profitable,
+                "today_index_net": today_index_net,
+                "today_index_count": idx_cnt,
+                "consecutive_losses": consecutive_losses,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": True,
+                "status_label": f"STOPPED TODAY ({consecutive_losses} Losses)",
+                "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
+            }
+
+        # Rule 2: If 2 or more losses happen (loss streak >= pause threshold), enter lockdown cooling pause
+        if consecutive_losses >= self.index_loss_streak_pause:
+            pause_mins = self.index_pause_hours * 60.0
+            elapsed_mins = 0.0
+            if last_loss_exit_dt:
+                elapsed_mins = max(0.0, (now - last_loss_exit_dt).total_seconds() / 60.0)
+
+            if elapsed_mins < pause_mins:
+                rem_mins = round(pause_mins - elapsed_mins, 1)
+                pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
+                pause_until_str = pause_until_dt.strftime("%H:%M")
+                return False, f"⏸️ Index trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
+                    "dynamic_enabled": True,
+                    "allowed": False,
+                    "day_profitable": day_profitable,
+                    "today_index_net": today_index_net,
+                    "today_index_count": idx_cnt,
+                    "consecutive_losses": consecutive_losses,
+                    "is_paused": True,
+                    "pause_remaining_minutes": rem_mins,
+                    "pause_until": pause_until_str,
+                    "is_stopped_for_day": False,
+                    "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
+                    "status_message": f"In {self.index_pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
+                }
+            else:
+                # Pause has expired -> Allowed to try next trade!
+                return True, f"Allowed: Cooling pause of {self.index_pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
+                    "dynamic_enabled": True,
+                    "allowed": True,
+                    "day_profitable": day_profitable,
+                    "today_index_net": today_index_net,
+                    "today_index_count": idx_cnt,
+                    "consecutive_losses": consecutive_losses,
+                    "is_paused": False,
+                    "pause_remaining_minutes": 0.0,
+                    "is_stopped_for_day": False,
+                    "status_label": f"RESUMED (Trying Trade #{consecutive_losses + 1})",
+                    "status_message": f"Cooling pause completed after {consecutive_losses} losses; permitted to try next trade"
+                }
+
+        # Rule 1: If the day is profitable, unlimited trades!
+        if day_profitable:
+            return True, f"Allowed: Day is profitable (+₹{today_index_net:,.2f}) - Unlimited index trades", {
+                "dynamic_enabled": True,
+                "allowed": True,
+                "day_profitable": True,
+                "today_index_net": today_index_net,
+                "today_index_count": idx_cnt,
+                "consecutive_losses": consecutive_losses,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": False,
+                "status_label": f"UNLIMITED (+₹{today_index_net:,.0f} 🟢)",
+                "status_message": "Day is profitable. Unlimited index trades permitted."
+            }
+
+        # Day is not yet profitable, but streak < 2 (0 or 1 loss) -> Allowed
+        return True, f"Allowed: Dynamic index active ({consecutive_losses} loss streak, P&L: ₹{today_index_net:,.2f})", {
+            "dynamic_enabled": True,
+            "allowed": True,
+            "day_profitable": False,
+            "today_index_net": today_index_net,
+            "today_index_count": idx_cnt,
+            "consecutive_losses": consecutive_losses,
+            "is_paused": False,
+            "pause_remaining_minutes": 0.0,
+            "is_stopped_for_day": False,
+            "status_label": f"{idx_cnt}/∞ (Streak: {consecutive_losses}L)",
+            "status_message": f"Active dynamic trading: {consecutive_losses} loss streak"
+        }
 
     def check_commodity_dynamic_trade_allowed(
         self,
@@ -404,28 +770,25 @@ class PaperTradeDaemon:
         today_comm_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_comm_trades), 2)
         day_profitable = (today_comm_net > 0)
 
-        # Count consecutive losses at the end of today's commodity trades
+        # Count consecutive losses at the end of today's commodity trades (respecting manual pause reset)
         consecutive_losses = 0
         last_loss_exit_dt: Optional[datetime] = None
+        comm_reset_dt: Optional[datetime] = None
+        if self.commodity_pause_reset_at:
+            try:
+                comm_reset_dt = datetime.fromisoformat(self.commodity_pause_reset_at)
+            except Exception:
+                pass
+
         for t in reversed(today_comm_trades):
+            ex_dt = self._parse_trade_exit_dt(t, now)
+            if comm_reset_dt and ex_dt <= comm_reset_dt:
+                break
             net_val = float(t.get("net", t.get("net_pnl", 0.0)))
             if net_val <= 0:
                 consecutive_losses += 1
                 if last_loss_exit_dt is None:
-                    ex_val = t.get("exit_time")
-                    if isinstance(ex_val, datetime):
-                        last_loss_exit_dt = ex_val
-                    elif isinstance(ex_val, str) and ":" in ex_val:
-                        try:
-                            parts = [int(p) for p in ex_val.split(":")]
-                            last_loss_exit_dt = now.replace(
-                                hour=parts[0],
-                                minute=parts[1],
-                                second=parts[2] if len(parts) > 2 else 0,
-                                microsecond=0
-                            )
-                        except Exception:
-                            pass
+                    last_loss_exit_dt = ex_dt
             else:
                 break
 
@@ -450,8 +813,8 @@ class PaperTradeDaemon:
                 "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
             }
 
-        # Rule 2: If 2 trades consecutively getting loss, pause 2-3 hours (default 2.5h), then try again
-        if consecutive_losses == self.commodity_loss_streak_pause:
+        # Rule 2: If 2 or more trades consecutively getting loss, pause for configurable commodity_pause_hours
+        if consecutive_losses >= self.commodity_loss_streak_pause:
             pause_mins = self.commodity_pause_hours * 60.0
             elapsed_mins = 0.0
             if last_loss_exit_dt:
@@ -461,7 +824,7 @@ class PaperTradeDaemon:
                 rem_mins = round(pause_mins - elapsed_mins, 1)
                 pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
                 pause_until_str = pause_until_dt.strftime("%H:%M")
-                return False, f"⏸️ Commodity trading paused: 2 consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
+                return False, f"⏸️ Commodity trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
                     "dynamic_enabled": True,
                     "allowed": False,
                     "day_profitable": day_profitable,
@@ -473,11 +836,11 @@ class PaperTradeDaemon:
                     "pause_until": pause_until_str,
                     "is_stopped_for_day": False,
                     "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
-                    "status_message": f"In {self.commodity_pause_hours}h cooling pause after 2 consecutive losses. Resumes at {pause_until_str} IST"
+                    "status_message": f"In {self.commodity_pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
                 }
             else:
                 # Pause has expired -> Try again!
-                return True, f"Allowed: Cooling pause of {self.commodity_pause_hours}h completed. Trying trade #3", {
+                return True, f"Allowed: Cooling pause of {self.commodity_pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
                     "dynamic_enabled": True,
                     "allowed": True,
                     "day_profitable": day_profitable,
@@ -522,6 +885,179 @@ class PaperTradeDaemon:
             "status_message": "Active dynamic commodity trading"
         }
 
+    def check_gold_dynamic_trade_allowed(
+        self,
+        now: Optional[datetime] = None,
+        today_str: Optional[str] = None
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Evaluates dynamic gold trade rules:
+        1. If the day is profitable (today net P&L > 0) -> Unlimited trades allowed.
+        2. If 2 trades consecutively result in loss -> Take 2-2.5 hours pause (default 2h), then try again.
+        3. If 3rd trade also results in loss -> Stop gold trading for the day.
+        """
+        if now is None:
+            now = datetime.now()
+        if today_str is None:
+            today_str = now.strftime("%Y-%m-%d")
+
+        if not getattr(self, "gold_dynamic_trade_limit", True):
+            idx_cnt, comm_cnt, tot_cnt = self.get_today_trade_counts(today_str)
+            gold_cnt = len([t for t in self.trade_history if t.get("date") == today_str and self._is_gold_trade(t)])
+            max_g = getattr(self, "max_trades_gold", 4)
+            if max_g > 0 and gold_cnt >= max_g:
+                return False, f"Static gold trade limit reached ({gold_cnt}/{max_g})", {
+                    "dynamic_enabled": False,
+                    "allowed": False,
+                    "day_profitable": False,
+                    "today_gold_net": 0.0,
+                    "today_gold_count": gold_cnt,
+                    "status_label": f"STATIC CAP ({gold_cnt}/{max_g})",
+                    "status_message": f"Static trade cap of {max_g} reached"
+                }
+            return True, "Static gold trade allowed", {
+                "dynamic_enabled": False,
+                "allowed": True,
+                "day_profitable": False,
+                "today_gold_net": 0.0,
+                "today_gold_count": gold_cnt,
+                "status_label": f"STATIC ({gold_cnt}/{max_g})",
+                "status_message": "Within static trade limit"
+            }
+
+        today_trades = [t for t in self.trade_history if t.get("date") == today_str]
+        today_gold_trades = [t for t in today_trades if self._is_gold_trade(t)]
+        gold_cnt = len(today_gold_trades)
+
+        if gold_cnt == 0:
+            return True, "Allowed: First gold trade of the day", {
+                "dynamic_enabled": True,
+                "allowed": True,
+                "day_profitable": False,
+                "today_gold_net": 0.0,
+                "today_gold_count": 0,
+                "consecutive_losses": 0,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": False,
+                "status_label": "DYNAMIC ACTIVE (0 trades)",
+                "status_message": "Ready for gold entry"
+            }
+
+        today_gold_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_gold_trades), 2)
+        day_profitable = (today_gold_net > 0)
+
+        consecutive_losses = 0
+        last_loss_exit_dt: Optional[datetime] = None
+        gold_reset_dt: Optional[datetime] = None
+        if getattr(self, "gold_pause_reset_at", None):
+            try:
+                gold_reset_dt = datetime.fromisoformat(self.gold_pause_reset_at)
+            except Exception:
+                pass
+
+        for t in reversed(today_gold_trades):
+            ex_dt = self._parse_trade_exit_dt(t, now)
+            if gold_reset_dt and ex_dt <= gold_reset_dt:
+                break
+            net_val = float(t.get("net", t.get("net_pnl", 0.0)))
+            if net_val <= 0:
+                consecutive_losses += 1
+                if last_loss_exit_dt is None:
+                    last_loss_exit_dt = ex_dt
+            else:
+                break
+
+        if consecutive_losses > 0 and getattr(self, "last_gold_exit_time", None) and isinstance(self.last_gold_exit_time, datetime):
+            if last_loss_exit_dt is None or self.last_gold_exit_time > last_loss_exit_dt:
+                last_loss_exit_dt = self.last_gold_exit_time
+
+        streak_stop = getattr(self, "gold_loss_streak_stop", 3)
+        if consecutive_losses >= streak_stop:
+            return False, f"🛑 Gold trading stopped for today: {consecutive_losses} consecutive losses reached", {
+                "dynamic_enabled": True,
+                "allowed": False,
+                "day_profitable": day_profitable,
+                "today_gold_net": today_gold_net,
+                "today_gold_count": gold_cnt,
+                "consecutive_losses": consecutive_losses,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": True,
+                "status_label": f"STOPPED TODAY ({consecutive_losses} Losses)",
+                "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
+            }
+
+        streak_pause = getattr(self, "gold_loss_streak_pause", 2)
+        pause_hours = getattr(self, "gold_pause_hours", 2.0)
+        if consecutive_losses >= streak_pause:
+            pause_mins = pause_hours * 60.0
+            elapsed_mins = 0.0
+            if last_loss_exit_dt:
+                elapsed_mins = max(0.0, (now - last_loss_exit_dt).total_seconds() / 60.0)
+
+            if elapsed_mins < pause_mins:
+                rem_mins = round(pause_mins - elapsed_mins, 1)
+                pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
+                pause_until_str = pause_until_dt.strftime("%H:%M")
+                return False, f"⏸️ Gold trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
+                    "dynamic_enabled": True,
+                    "allowed": False,
+                    "day_profitable": day_profitable,
+                    "today_gold_net": today_gold_net,
+                    "today_gold_count": gold_cnt,
+                    "consecutive_losses": consecutive_losses,
+                    "is_paused": True,
+                    "pause_remaining_minutes": rem_mins,
+                    "pause_until": pause_until_str,
+                    "is_stopped_for_day": False,
+                    "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
+                    "status_message": f"In {pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
+                }
+            else:
+                return True, f"Allowed: Cooling pause of {pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
+                    "dynamic_enabled": True,
+                    "allowed": True,
+                    "day_profitable": day_profitable,
+                    "today_gold_net": today_gold_net,
+                    "today_gold_count": gold_cnt,
+                    "consecutive_losses": consecutive_losses,
+                    "is_paused": False,
+                    "pause_remaining_minutes": 0.0,
+                    "is_stopped_for_day": False,
+                    "status_label": "RESUMED (Trying Trade #3)",
+                    "status_message": "Cooling pause completed after 2 losses; permitted to try trade #3"
+                }
+
+        if day_profitable:
+            return True, f"Allowed: Day is profitable (+₹{today_gold_net:,.2f}) - Unlimited gold trades", {
+                "dynamic_enabled": True,
+                "allowed": True,
+                "day_profitable": True,
+                "today_gold_net": today_gold_net,
+                "today_gold_count": gold_cnt,
+                "consecutive_losses": consecutive_losses,
+                "is_paused": False,
+                "pause_remaining_minutes": 0.0,
+                "is_stopped_for_day": False,
+                "status_label": f"UNLIMITED (+₹{today_gold_net:,.0f} 🟢)",
+                "status_message": "Day is profitable. Unlimited gold trades permitted."
+            }
+
+        return True, f"Allowed: Dynamic gold active ({consecutive_losses} loss streak, P&L: ₹{today_gold_net:,.2f})", {
+            "dynamic_enabled": True,
+            "allowed": True,
+            "day_profitable": False,
+            "today_gold_net": today_gold_net,
+            "today_gold_count": gold_cnt,
+            "consecutive_losses": consecutive_losses,
+            "is_paused": False,
+            "pause_remaining_minutes": 0.0,
+            "is_stopped_for_day": False,
+            "status_label": f"DYNAMIC ({gold_cnt} trades | ₹{today_gold_net:,.0f})",
+            "status_message": "Active dynamic gold trading"
+        }
+
     def bootstrap_bars_from_db(self):
         """Loads today's completed 1-minute candles from TimescaleDB on engine startup."""
         try:
@@ -549,7 +1085,31 @@ class PaperTradeDaemon:
                 GROUP BY bucket ORDER BY bucket ASC
             """, (f"{today_str} 09:15:00+05:30",))
             rows = cur.fetchall()
-            conn.close()
+
+            # Fallback & Backfill: ensure we have at least 300 bars by backfilling from recent historical minute_candles
+            if len(rows) < 300:
+                needed = 300 - len(rows)
+                try:
+                    if rows:
+                        first_ts = rows[0][0]
+                        cur.execute("""
+                            SELECT timestamp, open, high, low, close, volume
+                            FROM minute_candles
+                            WHERE symbol IN ('NIFTY', 'NIFTY 50') AND timestamp < %s
+                            ORDER BY timestamp DESC LIMIT %s
+                        """, (first_ts, needed))
+                    else:
+                        cur.execute("""
+                            SELECT timestamp, open, high, low, close, volume
+                            FROM minute_candles
+                            WHERE symbol IN ('NIFTY', 'NIFTY 50')
+                            ORDER BY timestamp DESC LIMIT %s
+                        """, (needed,))
+                    prev_rows = cur.fetchall()
+                    if prev_rows:
+                        rows = list(reversed(prev_rows)) + list(rows)
+                except Exception as bfe:
+                    logger.debug(f"PaperTradeDaemon: NIFTY backfill from minute_candles error: {bfe}")
 
             if rows:
                 if "NIFTY" not in self.bar_history:
@@ -566,13 +1126,51 @@ class PaperTradeDaemon:
                         "symbol": "NIFTY"
                     })
                 logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['NIFTY'])} 1-min NIFTY bars from TimescaleDB.")
+
+            # Also bootstrap recent CRUDEOIL bars from TimescaleDB live ticks (last 24h)
+            try:
+                crude_since = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d 09:00:00+05:30")
+                cur.execute("""
+                    SELECT time_bucket('1 minute', timestamp) AS bucket,
+                           first(price, timestamp) as o,
+                           max(price) as h,
+                           min(price) as l,
+                           last(price, timestamp) as c,
+                           max(volume) as v
+                    FROM tick_data
+                    WHERE timestamp >= %s AND symbol = 'CRUDEOIL'
+                    GROUP BY bucket ORDER BY bucket ASC
+                """, (crude_since,))
+                c_rows = cur.fetchall()
+                if c_rows:
+                    self.bar_history["CRUDEOIL"] = []
+                    ist_tz = timezone(timedelta(hours=5, minutes=30))
+                    for r in c_rows[-500:]:
+                        ts_obj = r[0]
+                        if hasattr(ts_obj, "tzinfo") and ts_obj.tzinfo is not None:
+                            ts_obj = ts_obj.astimezone(ist_tz)
+                        b_ts = ts_obj.strftime("%Y-%m-%d %H:%M:00") if hasattr(ts_obj, "strftime") else str(ts_obj)
+                        self.bar_history["CRUDEOIL"].append({
+                            "timestamp": b_ts,
+                            "open": float(r[1]),
+                            "high": float(r[2]),
+                            "low": float(r[3]),
+                            "close": float(r[4]),
+                            "volume": int(r[5] or 0),
+                            "symbol": "CRUDEOIL"
+                        })
+                    logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['CRUDEOIL'])} live 1-min CRUDEOIL bars from TimescaleDB.")
+            except Exception as ce:
+                logger.debug(f"PaperTradeDaemon: CRUDE DB bar bootstrap skipped: {ce}")
+
+            conn.close()
         except Exception as e:
             logger.debug(f"PaperTradeDaemon: DB bar bootstrap skipped: {e}")
 
-        # Bootstrap recent CRUDEOIL 1-minute bars from historical archive for immediate 1H-trend & 30-bar indicators
+        # Fallback: Bootstrap CRUDEOIL 1-minute bars from historical archive if DB had none
         try:
             crude_csv = DATA_DIR / "historical" / "CRUDEOIL_1min_3years.csv"
-            if crude_csv.exists() and "CRUDEOIL" not in self.bar_history:
+            if crude_csv.exists() and not self.bar_history.get("CRUDEOIL"):
                 df_c = pd.read_csv(crude_csv).tail(500)
                 self.bar_history["CRUDEOIL"] = []
                 for _, row in df_c.iterrows():
@@ -589,6 +1187,53 @@ class PaperTradeDaemon:
         except Exception as e:
             logger.debug(f"PaperTradeDaemon: CRUDE bar bootstrap skipped: {e}")
 
+        # Fallback: Bootstrap GOLD 1-minute bars from historical archive if DB had none
+        try:
+            gold_csv = DATA_DIR / "historical" / "GOLD_1min_3years.csv"
+            if gold_csv.exists() and not self.bar_history.get("GOLD"):
+                df_g = pd.read_csv(gold_csv).tail(500)
+                self.bar_history["GOLD"] = []
+                for _, row in df_g.iterrows():
+                    self.bar_history["GOLD"].append({
+                        "timestamp": str(row["datetime"]),
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": int(row.get("volume", 0) or 0),
+                        "symbol": "GOLD"
+                    })
+                logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['GOLD'])} 1-min GOLD bars from archive.")
+        except Exception as e:
+            logger.debug(f"PaperTradeDaemon: GOLD bar bootstrap skipped: {e}")
+
+        # Fallback: Bootstrap SENSEX 1-minute bars from historical archive if DB had none
+        try:
+            sensex_csv = DATA_DIR / "historical" / "SENSEX_1min_3years.csv"
+            if sensex_csv.exists() and not self.bar_history.get("SENSEX"):
+                df_s = pd.read_csv(sensex_csv).tail(500)
+                self.bar_history["SENSEX"] = []
+                for _, row in df_s.iterrows():
+                    self.bar_history["SENSEX"].append({
+                        "timestamp": str(row["datetime"]),
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": int(row.get("volume", 0) or 0),
+                        "symbol": "SENSEX"
+                    })
+                logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['SENSEX'])} 1-min SENSEX bars from archive.")
+        except Exception as e:
+            logger.debug(f"PaperTradeDaemon: SENSEX bar bootstrap skipped: {e}")
+
+        # Initial evaluation of ML diagnostics for bootstrapped bars
+        try:
+            for s in ("NIFTY", "SENSEX", "CRUDEOIL", "GOLD"):
+                self._update_symbol_ml_score(s)
+        except Exception as e:
+            logger.debug(f"PaperTradeDaemon: Initial ML score eval error: {e}")
+
     def load_state(self):
         """Restores persistent paper trading portfolio from disk with dual-account segregation."""
         if STATE_FILE.exists():
@@ -598,26 +1243,74 @@ class PaperTradeDaemon:
                     self.strategy = data.get("strategy", self.strategy)
                     self.max_trades_index = int(data.get("max_trades_index", 4))
                     self.max_trades_commodity = int(data.get("max_trades_commodity", 4))
+                    self.index_dynamic_trade_limit = bool(data.get("index_dynamic_trade_limit", True))
+                    self.index_pause_hours = float(data.get("index_pause_hours", 2.0))
+                    self.index_loss_streak_pause = int(data.get("index_loss_streak_pause", 2))
+                    self.index_loss_streak_stop = int(data.get("index_loss_streak_stop", 3))
                     self.commodity_dynamic_trade_limit = bool(data.get("commodity_dynamic_trade_limit", True))
                     self.commodity_pause_hours = float(data.get("commodity_pause_hours", 2.5))
-                    saved_total = int(data.get("max_trades_per_day", 8))
-                    if saved_total <= 4:
-                        saved_total = self.max_trades_index + self.max_trades_commodity
-                    self.max_trades_per_day = saved_total
-                    self.blocked_time_slots = data.get("blocked_time_slots", self.blocked_time_slots)
+                    self.commodity_loss_streak_pause = int(data.get("commodity_loss_streak_pause", 2))
+                    self.commodity_loss_streak_stop = int(data.get("commodity_loss_streak_stop", 3))
+                    self.index_pause_reset_at = data.get("index_pause_reset_at")
+                    self.commodity_pause_reset_at = data.get("commodity_pause_reset_at")
+                    self.gold_pause_reset_at = data.get("gold_pause_reset_at")
+
+                    # Per-Segment Trading Toggles & Independent Configurations
+                    self.equity_trading_enabled = bool(data.get("equity_trading_enabled", True))
+                    self.commodity_trading_enabled = bool(data.get("commodity_trading_enabled", True))
+                    self.gold_trading_enabled = bool(data.get("gold_trading_enabled", False))
+
+                    self.equity_strategy = str(data.get("equity_strategy", self.strategy))
+                    self.commodity_strategy = str(data.get("commodity_strategy", self.strategy))
+                    self.gold_strategy = str(data.get("gold_strategy", self.strategy))
+
+                    self.max_trades_gold = int(data.get("max_trades_gold", 0))
+                    self.gold_dynamic_trade_limit = bool(data.get("gold_dynamic_trade_limit", True))
+                    self.gold_pause_hours = float(data.get("gold_pause_hours", 2.0))
+                    self.gold_loss_streak_pause = int(data.get("gold_loss_streak_pause", 2))
+                    self.gold_loss_streak_stop = int(data.get("gold_loss_streak_stop", 3))
+
+                    self.max_trades_index = int(data.get("max_trades_index", 0))
+                    self.max_trades_commodity = int(data.get("max_trades_commodity", 0))
+                    self.max_trades_per_day = int(data.get("max_trades_per_day", 0))
+
+                    if self.index_dynamic_trade_limit or self.max_trades_index in (4, 8):
+                        self.max_trades_index = 0
+                    if self.commodity_dynamic_trade_limit or self.max_trades_commodity in (4, 8):
+                        self.max_trades_commodity = 0
+                    if self.gold_dynamic_trade_limit or self.max_trades_gold in (4, 8):
+                        self.max_trades_gold = 0
+                    if self.max_trades_per_day in (4, 8):
+                        self.max_trades_per_day = 0
+                    saved_slots = data.get("blocked_time_slots")
+                    if saved_slots and isinstance(saved_slots, list) and len(saved_slots) > 0:
+                        self.blocked_time_slots = self._parse_blocked_slots(saved_slots)
+                    eq_slots = data.get("equity_blocked_time_slots")
+                    if eq_slots and isinstance(eq_slots, list) and len(eq_slots) > 0:
+                        self.equity_blocked_time_slots = self._parse_blocked_slots(eq_slots)
+                    comm_slots = data.get("commodity_blocked_time_slots")
+                    if comm_slots and isinstance(comm_slots, list) and len(comm_slots) > 0:
+                        self.commodity_blocked_time_slots = self._parse_blocked_slots(comm_slots)
+                    gold_slots = data.get("gold_blocked_time_slots")
+                    if gold_slots and isinstance(gold_slots, list) and len(gold_slots) > 0:
+                        self.gold_blocked_time_slots = self._parse_blocked_slots(gold_slots)
                     self.active_trades = {}
                     if "active_trades" in data and isinstance(data["active_trades"], list):
                         for at in data["active_trades"]:
                             if isinstance(at, dict):
-                                seg = "commodity" if self._is_commodity_trade(at) else "equity"
-                                self.active_trades[seg] = at
+                                self.active_trades[self._trade_segment_key(at)] = at
                     elif "active_trade" in data and isinstance(data["active_trade"], dict):
                         at = data["active_trade"]
-                        seg = "commodity" if self._is_commodity_trade(at) else "equity"
-                        self.active_trades[seg] = at
+                        self.active_trades[self._trade_segment_key(at)] = at
+
+                    if self.active_trades:
+                        for at in self.active_trades.values():
+                            c = at.get("contract")
+                            if c:
+                                self._subscribe_active_contract(c)
                     self.trade_history = data.get("trade_history", [])
 
-                    # Dual-Account Segregation (ICICI Direct style separate ledgers)
+                    # Triple-Account Segregation (Separate Index, MCX, and Gold/Bullion Ledgers)
                     if "equity_capital" in data and "commodity_capital" in data:
                         self.equity_initial_capital = float(data.get("equity_initial_capital", 20000.0))
                         self.equity_capital = float(data.get("equity_capital", 20000.0))
@@ -628,18 +1321,28 @@ class PaperTradeDaemon:
                         self.commodity_capital = float(data.get("commodity_capital", 50000.0))
                         self.commodity_blocked_capital = float(data.get("commodity_blocked_capital", 0.0))
                         self.commodity_available_capital = float(data.get("commodity_available_capital", self.commodity_capital - self.commodity_blocked_capital))
+
+                        self.gold_initial_capital = float(data.get("gold_initial_capital", 50000.0))
+                        self.gold_capital = float(data.get("gold_capital", 50000.0))
+                        self.gold_blocked_capital = float(data.get("gold_blocked_capital", 0.0))
+                        self.gold_available_capital = float(data.get("gold_available_capital", self.gold_capital - self.gold_blocked_capital))
                     else:
-                        # Legacy state file migration: separate into 20k Stock fund and 50k Crude fund
+                        # Legacy state file migration: separate into 20k Stock fund, 50k Crude fund, 50k Gold fund
                         self.equity_initial_capital = 20000.0
                         self.commodity_initial_capital = 50000.0
-                        eq_pnl = sum(t.get("net", 0.0) for t in self.trade_history if not self._is_commodity_trade(t))
-                        comm_pnl = sum(t.get("net", 0.0) for t in self.trade_history if self._is_commodity_trade(t))
+                        self.gold_initial_capital = 50000.0
+                        eq_pnl = sum(t.get("net", 0.0) for t in self.trade_history if self._trade_segment_key(t) == "equity")
+                        comm_pnl = sum(t.get("net", 0.0) for t in self.trade_history if self._trade_segment_key(t) == "commodity")
+                        gold_pnl = sum(t.get("net", 0.0) for t in self.trade_history if self._trade_segment_key(t) == "gold")
                         self.equity_capital = round(self.equity_initial_capital + eq_pnl, 2)
                         self.equity_blocked_capital = 0.0
                         self.equity_available_capital = self.equity_capital
                         self.commodity_capital = round(self.commodity_initial_capital + comm_pnl, 2)
                         self.commodity_blocked_capital = 0.0
                         self.commodity_available_capital = self.commodity_capital
+                        self.gold_capital = round(self.gold_initial_capital + gold_pnl, 2)
+                        self.gold_blocked_capital = 0.0
+                        self.gold_available_capital = self.gold_capital
 
                     # Auto-normalize legacy trade records for backwards compatibility
                     for t in self.trade_history:
@@ -675,8 +1378,13 @@ class PaperTradeDaemon:
             except Exception as e:
                 logger.error(f"PaperTradeDaemon: Error loading state: {e}")
 
-    def reset_state(self, equity_capital: float = 20000.0, commodity_capital: float = 50000.0):
-        """Clears paper trading ledger and resets segregated ICICI account balances."""
+    def reset_state(
+        self,
+        equity_capital: float = 20000.0,
+        commodity_capital: float = 50000.0,
+        gold_capital: float = 50000.0,
+    ):
+        """Clears paper trading ledger and resets segregated Index, MCX & Gold balances."""
         self.equity_initial_capital = float(equity_capital)
         self.equity_capital = float(equity_capital)
         self.equity_blocked_capital = 0.0
@@ -687,29 +1395,145 @@ class PaperTradeDaemon:
         self.commodity_blocked_capital = 0.0
         self.commodity_available_capital = float(commodity_capital)
 
+        self.gold_initial_capital = float(gold_capital)
+        self.gold_capital = float(gold_capital)
+        self.gold_blocked_capital = 0.0
+        self.gold_available_capital = float(gold_capital)
+
         self.active_trades.clear()
         self._active_trade = None
         self.trade_history = []
         self.last_crude_exit_time = None
         self.last_equity_exit_time = None
+        self.last_gold_exit_time = None
         self.save_state()
         logger.info(
             f"🔄 [PAPER TRADE RESET] Ledger cleared. Capital reset to Stock: ₹{equity_capital:,.2f} | "
-            f"Crude: ₹{commodity_capital:,.2f} (Total: ₹{self.capital:,.2f})"
+            f"Crude: ₹{commodity_capital:,.2f} | Gold: ₹{gold_capital:,.2f} (Active Total: ₹{self.capital:,.2f})"
         )
 
+    @staticmethod
+    def _normalize_time_str(t_str: Any) -> str:
+        """Normalizes time string e.g. '9:15' -> '09:15', '9:5' -> '09:05'."""
+        try:
+            s = str(t_str).strip()
+            parts = s.split(":")
+            if len(parts) >= 2:
+                h = parts[0].strip().zfill(2)
+                m = parts[1].strip().zfill(2)
+                return f"{h}:{m}"
+        except Exception:
+            pass
+        return str(t_str).strip()
+
+    def _parse_blocked_slots(self, raw_slots: Any) -> List[List[str]]:
+        if isinstance(raw_slots, list):
+            res = []
+            for item in raw_slots:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    t1 = self._normalize_time_str(item[0])
+                    t2 = self._normalize_time_str(item[1])
+                    if t1 and t2:
+                        res.append([t1, t2])
+                elif isinstance(item, str):
+                    sep = "-" if "-" in item else ("to" if "to" in item.lower() else None)
+                    if sep:
+                        parts = [p.strip() for p in item.split(sep, 1)]
+                        if len(parts) == 2 and parts[0] and parts[1]:
+                            res.append([self._normalize_time_str(parts[0]), self._normalize_time_str(parts[1])])
+            return res if res else (raw_slots if all(isinstance(x, list) for x in raw_slots) else [])
+        if isinstance(raw_slots, str):
+            sep = "-" if "-" in raw_slots else ("to" if "to" in raw_slots.lower() else None)
+            if sep:
+                parts = [p.strip() for p in raw_slots.split(sep, 1)]
+                if len(parts) == 2 and parts[0] and parts[1]:
+                    return [[self._normalize_time_str(parts[0]), self._normalize_time_str(parts[1])]]
+        return []
+
+    def _is_time_in_slot(self, now: datetime, slots: List[Any]) -> bool:
+        """Evaluates whether current time falls within any blocked window using time objects."""
+        if not slots:
+            return False
+        curr_t = now.time()
+        for slot in slots:
+            try:
+                if isinstance(slot, (list, tuple)) and len(slot) >= 2:
+                    p1 = self._normalize_time_str(slot[0]).split(":")
+                    p2 = self._normalize_time_str(slot[1]).split(":")
+                    t_from = dt_time(int(p1[0]), int(p1[1]))
+                    t_to = dt_time(int(p2[0]), int(p2[1]))
+                    if t_from <= curr_t < t_to:
+                        return True
+                elif isinstance(slot, dict) and "start" in slot and "end" in slot:
+                    p1 = self._normalize_time_str(slot["start"]).split(":")
+                    p2 = self._normalize_time_str(slot["end"]).split(":")
+                    t_from = dt_time(int(p1[0]), int(p1[1]))
+                    t_to = dt_time(int(p2[0]), int(p2[1]))
+                    if t_from <= curr_t < t_to:
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def get_segment_configs(self) -> Dict[str, Dict[str, Any]]:
+        """Returns independent per-segment configurations for Index, MCX, and Gold."""
+        return {
+            "index": {
+                "enabled": bool(self.equity_trading_enabled),
+                "capital": round(self.equity_capital, 2),
+                "initial_capital": round(self.equity_initial_capital, 2),
+                "available_capital": round(self.equity_available_capital, 2),
+                "blocked_capital": round(self.equity_blocked_capital, 2),
+                "strategy": self.equity_strategy,
+                "blocked_time_slots": self.equity_blocked_time_slots,
+                "dynamic_trade_limit": bool(self.index_dynamic_trade_limit),
+                "max_trades_per_day": self.max_trades_index,
+                "pause_hours": self.index_pause_hours,
+                "loss_streak_pause": self.index_loss_streak_pause,
+                "loss_streak_stop": self.index_loss_streak_stop,
+            },
+            "mcx": {
+                "enabled": bool(self.commodity_trading_enabled),
+                "capital": round(self.commodity_capital, 2),
+                "initial_capital": round(self.commodity_initial_capital, 2),
+                "available_capital": round(self.commodity_available_capital, 2),
+                "blocked_capital": round(self.commodity_blocked_capital, 2),
+                "strategy": self.commodity_strategy,
+                "blocked_time_slots": self.commodity_blocked_time_slots,
+                "dynamic_trade_limit": bool(self.commodity_dynamic_trade_limit),
+                "max_trades_per_day": self.max_trades_commodity,
+                "pause_hours": self.commodity_pause_hours,
+                "loss_streak_pause": self.commodity_loss_streak_pause,
+                "loss_streak_stop": self.commodity_loss_streak_stop,
+            },
+            "gold": {
+                "enabled": bool(self.gold_trading_enabled),
+                "capital": round(self.gold_capital, 2),
+                "initial_capital": round(self.gold_initial_capital, 2),
+                "available_capital": round(self.gold_available_capital, 2),
+                "blocked_capital": round(self.gold_blocked_capital, 2),
+                "strategy": self.gold_strategy,
+                "blocked_time_slots": self.gold_blocked_time_slots,
+                "dynamic_trade_limit": bool(self.gold_dynamic_trade_limit),
+                "max_trades_per_day": self.max_trades_gold,
+                "pause_hours": self.gold_pause_hours,
+                "loss_streak_pause": self.gold_loss_streak_pause,
+                "loss_streak_stop": self.gold_loss_streak_stop,
+            },
+        }
+
     def save_state(self):
-        """Persists paper trading state to disk with segregated fund accounting."""
+        """Persists paper trading state to disk with segregated 3-segment accounting & configs."""
         try:
             payload = {
                 "strategy": self.strategy,
-                # Aggregated Balances
+                # Aggregated Active Balances
                 "capital": round(self.capital, 2),
                 "total_capital": round(self.capital, 2),
                 "blocked_capital": round(self.blocked_capital, 2),
                 "available_capital": round(self.available_capital, 2),
                 "initial_capital": round(self.initial_capital, 2),
-                # Segregated ICICI Accounts
+                # Segregated Segment Accounts
                 "equity_capital": round(self.equity_capital, 2),
                 "equity_initial_capital": round(self.equity_initial_capital, 2),
                 "equity_blocked_capital": round(self.equity_blocked_capital, 2),
@@ -718,13 +1542,42 @@ class PaperTradeDaemon:
                 "commodity_initial_capital": round(self.commodity_initial_capital, 2),
                 "commodity_blocked_capital": round(self.commodity_blocked_capital, 2),
                 "commodity_available_capital": round(self.commodity_available_capital, 2),
+                "gold_capital": round(self.gold_capital, 2),
+                "gold_initial_capital": round(self.gold_initial_capital, 2),
+                "gold_blocked_capital": round(self.gold_blocked_capital, 2),
+                "gold_available_capital": round(self.gold_available_capital, 2),
+                # Per-Segment Enables & Configs
+                "equity_trading_enabled": self.equity_trading_enabled,
+                "commodity_trading_enabled": self.commodity_trading_enabled,
+                "gold_trading_enabled": self.gold_trading_enabled,
+                "equity_strategy": self.equity_strategy,
+                "commodity_strategy": self.commodity_strategy,
+                "gold_strategy": self.gold_strategy,
+                "equity_blocked_time_slots": self.equity_blocked_time_slots,
+                "commodity_blocked_time_slots": self.commodity_blocked_time_slots,
+                "gold_blocked_time_slots": self.gold_blocked_time_slots,
+                "segment_configs": self.get_segment_configs(),
                 # Limits & Controls
                 "max_trades_per_day": self.max_trades_per_day,
                 "max_trades_total": self.max_trades_per_day,
                 "max_trades_index": self.max_trades_index,
                 "max_trades_commodity": self.max_trades_commodity,
+                "max_trades_gold": self.max_trades_gold,
+                "index_dynamic_trade_limit": self.index_dynamic_trade_limit,
+                "index_pause_hours": self.index_pause_hours,
+                "index_loss_streak_pause": self.index_loss_streak_pause,
+                "index_loss_streak_stop": self.index_loss_streak_stop,
                 "commodity_dynamic_trade_limit": self.commodity_dynamic_trade_limit,
                 "commodity_pause_hours": self.commodity_pause_hours,
+                "commodity_loss_streak_pause": self.commodity_loss_streak_pause,
+                "commodity_loss_streak_stop": self.commodity_loss_streak_stop,
+                "gold_dynamic_trade_limit": self.gold_dynamic_trade_limit,
+                "gold_pause_hours": self.gold_pause_hours,
+                "gold_loss_streak_pause": self.gold_loss_streak_pause,
+                "gold_loss_streak_stop": self.gold_loss_streak_stop,
+                "index_pause_reset_at": self.index_pause_reset_at,
+                "commodity_pause_reset_at": self.commodity_pause_reset_at,
+                "gold_pause_reset_at": self.gold_pause_reset_at,
                 "blocked_time_slots": self.blocked_time_slots,
                 "active_trade": self.active_trade,
                 "active_trades": list(self.active_trades.values()) if hasattr(self, "active_trades") else ([] if not self.active_trade else [self.active_trade]),
@@ -737,21 +1590,88 @@ class PaperTradeDaemon:
             logger.error(f"PaperTradeDaemon: Error saving state: {e}")
 
     def update_config(self, params: Dict[str, Any]):
-        """Updates trading parameters from config modal."""
+        """Updates shared & independent per-segment trading parameters from Configuration modal."""
         if "strategy" in params and params["strategy"]:
             self.strategy = str(params["strategy"])
-        if "equity_capital" in params and float(params["equity_capital"]) > 0:
+            if "equity_strategy" not in params and "segment_configs" not in params:
+                self.equity_strategy = self.strategy
+            if "commodity_strategy" not in params and "segment_configs" not in params:
+                self.commodity_strategy = self.strategy
+
+        has_open_eq = "equity" in getattr(self, "active_trades", {})
+        has_open_comm = "commodity" in getattr(self, "active_trades", {})
+        has_open_gold = "gold" in getattr(self, "active_trades", {})
+
+        if "equity_capital" in params and float(params["equity_capital"]) > 0 and not has_open_eq:
             new_eq = float(params["equity_capital"])
-            if not self.trade_history and not self.active_trade:
-                self.equity_capital = new_eq
-                self.equity_initial_capital = new_eq
-        if "commodity_capital" in params and float(params["commodity_capital"]) > 0:
+            if not self.trade_history or "segment_configs" in params or "equity_capital" in params:
+                if not any(self._trade_segment_key(t) == "equity" for t in self.trade_history) or params.get("force_capital_update"):
+                    self.equity_capital = new_eq
+                    self.equity_initial_capital = new_eq
+                    self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
+        if "commodity_capital" in params and float(params["commodity_capital"]) > 0 and not has_open_comm:
             new_comm = float(params["commodity_capital"])
-            if not self.trade_history and not self.active_trade:
+            if not any(self._trade_segment_key(t) == "commodity" for t in self.trade_history) or params.get("force_capital_update"):
                 self.commodity_capital = new_comm
                 self.commodity_initial_capital = new_comm
+                self.commodity_available_capital = round(self.commodity_capital - self.commodity_blocked_capital, 2)
+        if "gold_capital" in params and float(params["gold_capital"]) >= 0 and not has_open_gold:
+            new_gold = float(params["gold_capital"])
+            if not any(self._trade_segment_key(t) == "gold" for t in self.trade_history) or params.get("force_capital_update"):
+                self.gold_capital = new_gold
+                self.gold_initial_capital = new_gold
+                self.gold_available_capital = round(self.gold_capital - self.gold_blocked_capital, 2)
+
+        # Segment enable toggles
+        if "equity_trading_enabled" in params:
+            self.equity_trading_enabled = bool(params["equity_trading_enabled"])
+        if "commodity_trading_enabled" in params:
+            self.commodity_trading_enabled = bool(params["commodity_trading_enabled"])
+        if "gold_trading_enabled" in params:
+            self.gold_trading_enabled = bool(params["gold_trading_enabled"])
+
+        # Independent strategy overrides
+        if params.get("equity_strategy"):
+            self.equity_strategy = str(params["equity_strategy"])
+            self.strategy = self.equity_strategy
+        if params.get("commodity_strategy"):
+            self.commodity_strategy = str(params["commodity_strategy"])
+        if params.get("gold_strategy"):
+            self.gold_strategy = str(params["gold_strategy"])
+
+        # Independent blocked windows
+        if "equity_blocked_slots" in params or "equity_blocked_time_slots" in params:
+            self.equity_blocked_time_slots = self._parse_blocked_slots(
+                params.get("equity_blocked_time_slots", params.get("equity_blocked_slots"))
+            )
+            self.blocked_time_slots = self.equity_blocked_time_slots
+        if "commodity_blocked_slots" in params or "commodity_blocked_time_slots" in params:
+            self.commodity_blocked_time_slots = self._parse_blocked_slots(
+                params.get("commodity_blocked_time_slots", params.get("commodity_blocked_slots"))
+            )
+        if "gold_blocked_slots" in params or "gold_blocked_time_slots" in params:
+            self.gold_blocked_time_slots = self._parse_blocked_slots(
+                params.get("gold_blocked_time_slots", params.get("gold_blocked_slots"))
+            )
+
         if "max_trades_index" in params:
-            self.max_trades_index = int(params["max_trades_index"])
+            idx_val = params["max_trades_index"]
+            if str(idx_val).lower() == "dynamic":
+                self.index_dynamic_trade_limit = True
+            else:
+                try:
+                    self.max_trades_index = int(idx_val)
+                except Exception:
+                    pass
+        if "index_dynamic_trade_limit" in params:
+            self.index_dynamic_trade_limit = bool(params["index_dynamic_trade_limit"])
+        if "index_pause_hours" in params and float(params["index_pause_hours"]) > 0:
+            self.index_pause_hours = float(params["index_pause_hours"])
+        if "index_loss_streak_pause" in params:
+            self.index_loss_streak_pause = int(params["index_loss_streak_pause"])
+        if "index_loss_streak_stop" in params:
+            self.index_loss_streak_stop = int(params["index_loss_streak_stop"])
+
         if "max_trades_commodity" in params:
             comm_val = params["max_trades_commodity"]
             if str(comm_val).lower() == "dynamic":
@@ -765,6 +1685,79 @@ class PaperTradeDaemon:
             self.commodity_dynamic_trade_limit = bool(params["commodity_dynamic_trade_limit"])
         if "commodity_pause_hours" in params and float(params["commodity_pause_hours"]) > 0:
             self.commodity_pause_hours = float(params["commodity_pause_hours"])
+        if "commodity_loss_streak_pause" in params:
+            self.commodity_loss_streak_pause = int(params["commodity_loss_streak_pause"])
+        if "commodity_loss_streak_stop" in params:
+            self.commodity_loss_streak_stop = int(params["commodity_loss_streak_stop"])
+
+        if "max_trades_gold" in params:
+            gold_val = params["max_trades_gold"]
+            if str(gold_val).lower() == "dynamic":
+                self.gold_dynamic_trade_limit = True
+            else:
+                try:
+                    self.max_trades_gold = int(gold_val)
+                except Exception:
+                    pass
+        if "gold_dynamic_trade_limit" in params:
+            self.gold_dynamic_trade_limit = bool(params["gold_dynamic_trade_limit"])
+        if "gold_pause_hours" in params and float(params["gold_pause_hours"]) > 0:
+            self.gold_pause_hours = float(params["gold_pause_hours"])
+
+        # Nested `segment_configs` payload support
+        seg_cfg = params.get("segment_configs")
+        if isinstance(seg_cfg, dict):
+            seg_map = (
+                ("index", "equity", "index"),
+                ("mcx", "commodity", "commodity"),
+                ("gold", "gold", "gold"),
+            )
+            for payload_key, cap_prefix, rule_prefix in seg_map:
+                sc = seg_cfg.get(payload_key)
+                if not isinstance(sc, dict):
+                    continue
+                if "enabled" in sc:
+                    setattr(self, f"{cap_prefix}_trading_enabled", bool(sc["enabled"]))
+                if sc.get("strategy"):
+                    setattr(self, f"{cap_prefix}_strategy", str(sc["strategy"]))
+                if "capital" in sc and float(sc["capital"]) >= 0 and cap_prefix not in getattr(self, "active_trades", {}):
+                    has_hist = any(self._trade_segment_key(t) == cap_prefix for t in self.trade_history)
+                    if not has_hist or sc.get("force_capital_update"):
+                        nc = float(sc["capital"])
+                        if cap_prefix != "gold" and nc <= 0:
+                            pass
+                        else:
+                            setattr(self, f"{cap_prefix}_capital", nc)
+                            setattr(self, f"{cap_prefix}_initial_capital", nc)
+                            blk = float(getattr(self, f"{cap_prefix}_blocked_capital", 0.0))
+                            setattr(self, f"{cap_prefix}_available_capital", round(nc - blk, 2))
+                if "blocked_time_slots" in sc or "blocked_slots" in sc:
+                    setattr(
+                        self,
+                        f"{cap_prefix}_blocked_time_slots",
+                        self._parse_blocked_slots(sc.get("blocked_time_slots", sc.get("blocked_slots"))),
+                    )
+                if "dynamic_trade_limit" in sc:
+                    setattr(self, f"{rule_prefix}_dynamic_trade_limit", bool(sc["dynamic_trade_limit"]))
+                if "max_trades_per_day" in sc:
+                    mv = sc["max_trades_per_day"]
+                    if str(mv).lower() == "dynamic":
+                        setattr(self, f"{rule_prefix}_dynamic_trade_limit", True)
+                    else:
+                        try:
+                            setattr(self, f"max_trades_{rule_prefix}", int(mv))
+                        except Exception:
+                            pass
+                if "pause_hours" in sc and float(sc["pause_hours"]) > 0:
+                    setattr(self, f"{rule_prefix}_pause_hours", float(sc["pause_hours"]))
+            self.strategy = self.equity_strategy
+            self.blocked_time_slots = self.equity_blocked_time_slots
+
+        # Generic lockdown/pause hours alias
+        if "pause_hours" in params and float(params["pause_hours"]) > 0:
+            p_val = float(params["pause_hours"])
+            self.index_pause_hours = p_val
+            self.commodity_pause_hours = p_val
         if "max_trades_per_day" in params:
             self.max_trades_per_day = int(params["max_trades_per_day"])
         elif "maxTradesPerDay" in params:
@@ -773,8 +1766,17 @@ class PaperTradeDaemon:
             self.max_trades_per_day = self.max_trades_index + self.max_trades_commodity
         if "blocked_time_slots" in params:
             self.blocked_time_slots = params["blocked_time_slots"]
+            if "equity_blocked_time_slots" not in params and "segment_configs" not in params:
+                self.equity_blocked_time_slots = self.blocked_time_slots
         elif "blockedTimeSlots" in params:
             self.blocked_time_slots = params["blockedTimeSlots"]
+            if "equity_blocked_time_slots" not in params and "segment_configs" not in params:
+                self.equity_blocked_time_slots = self.blocked_time_slots
+        elif "blocked_slots" in params:
+            parsed = self._parse_blocked_slots(params["blocked_slots"])
+            self.blocked_time_slots = parsed
+            if "equity_blocked_time_slots" not in params and "segment_configs" not in params:
+                self.equity_blocked_time_slots = parsed
         self.save_state()
         return self.get_config()
 
@@ -794,15 +1796,38 @@ class PaperTradeDaemon:
             "commodity_available_capital": round(self.commodity_available_capital, 2),
             "commodity_blocked_capital": round(self.commodity_blocked_capital, 2),
             "commodity_initial_capital": round(self.commodity_initial_capital, 2),
+            "gold_capital": round(self.gold_capital, 2),
+            "gold_available_capital": round(self.gold_available_capital, 2),
+            "gold_blocked_capital": round(self.gold_blocked_capital, 2),
+            "gold_initial_capital": round(self.gold_initial_capital, 2),
+            "equity_trading_enabled": self.equity_trading_enabled,
+            "commodity_trading_enabled": self.commodity_trading_enabled,
+            "gold_trading_enabled": self.gold_trading_enabled,
+            "equity_strategy": self.equity_strategy,
+            "commodity_strategy": self.commodity_strategy,
+            "gold_strategy": self.gold_strategy,
+            "equity_blocked_time_slots": self.equity_blocked_time_slots,
+            "commodity_blocked_time_slots": self.commodity_blocked_time_slots,
+            "gold_blocked_time_slots": self.gold_blocked_time_slots,
+            "segment_configs": self.get_segment_configs(),
             "max_trades_per_day": self.max_trades_per_day,
             "max_trades_total": self.max_trades_per_day,
             "max_trades_index": self.max_trades_index,
             "max_trades_commodity": self.max_trades_commodity,
+            "max_trades_gold": self.max_trades_gold,
+            "index_dynamic_trade_limit": self.index_dynamic_trade_limit,
+            "index_pause_hours": self.index_pause_hours,
+            "index_loss_streak_pause": self.index_loss_streak_pause,
+            "index_loss_streak_stop": self.index_loss_streak_stop,
             "commodity_dynamic_trade_limit": self.commodity_dynamic_trade_limit,
             "commodity_pause_hours": self.commodity_pause_hours,
+            "commodity_loss_streak_pause": self.commodity_loss_streak_pause,
+            "commodity_loss_streak_stop": self.commodity_loss_streak_stop,
+            "gold_dynamic_trade_limit": self.gold_dynamic_trade_limit,
+            "gold_pause_hours": self.gold_pause_hours,
             "blocked_time_slots": self.blocked_time_slots,
             "symbol": self.symbol,
-            "segment": "NIFTY & CRUDEOIL (Separate ICICI Ledgers)",
+            "segment": "Index (NSE) & MCX (Crude/Gas) [Gold Feed Only]",
             "contract": "Dynamic ATM (CE & PE)"
         }
 
@@ -837,6 +1862,8 @@ class PaperTradeDaemon:
             canon = "CRUDEOIL"
         elif symbol in ("NATURALGAS", "NATGAS", "MCX:NATURALGAS") or "574319" in symbol:
             canon = "NATURALGAS"
+        elif symbol in ("GOLD", "GOLDM", "MCX:GOLD", "MCX:GOLDM") or symbol.startswith("GOLD26") or symbol.startswith("GOLDM26"):
+            canon = "GOLD"
 
         if canon == "NIFTY":
             self.current_spot = ltp
@@ -849,20 +1876,42 @@ class PaperTradeDaemon:
             step = idx.get("strike_step", 50)
             idx["atm_strike"] = int(round(ltp / step) * step)
 
-            if "high" in tick and float(tick["high"]) > 0:
-                idx["high"] = round(float(tick["high"]), 2)
+            # Sanitize old un-normalized paise values for commodity symbols
+            if canon in ("NATURALGAS", "NATGAS"):
+                if idx.get("prev_close", 0) > 1000.0:
+                    idx["prev_close"] = round(idx["prev_close"] / 100.0, 2)
+                if idx.get("open", 0) > 1000.0:
+                    idx["open"] = round(idx["open"] / 100.0, 2)
+                if idx.get("high", 0) > 1000.0:
+                    idx["high"] = round(idx["high"] / 100.0, 2)
+                if idx.get("low", 0) > 1000.0:
+                    idx["low"] = round(idx["low"] / 100.0, 2)
+
+            t_high = float(tick.get("high") or 0.0)
+            if canon in ("NATURALGAS", "NATGAS") and t_high > 1000.0:
+                t_high /= 100.0
+            if t_high > 0:
+                idx["high"] = round(t_high, 2)
             else:
                 idx["high"] = max(idx.get("high", ltp), ltp)
 
-            if "low" in tick and float(tick["low"]) > 0:
-                idx["low"] = round(float(tick["low"]), 2)
+            t_low = float(tick.get("low") or 0.0)
+            if canon in ("NATURALGAS", "NATGAS") and t_low > 1000.0:
+                t_low /= 100.0
+            if t_low > 0:
+                idx["low"] = round(t_low, 2)
             else:
                 idx["low"] = min(idx.get("low", ltp), ltp)
 
-            if "open" in tick and float(tick["open"]) > 0:
-                idx["open"] = round(float(tick["open"]), 2)
+            t_open = float(tick.get("open") or 0.0)
+            if canon in ("NATURALGAS", "NATGAS") and t_open > 1000.0:
+                t_open /= 100.0
+            if t_open > 0:
+                idx["open"] = round(t_open, 2)
 
             close_val = float(tick.get("close") or idx.get("prev_close") or 0.0)
+            if canon in ("NATURALGAS", "NATGAS") and close_val > 1000.0:
+                close_val /= 100.0
             if close_val > 0:
                 idx["prev_close"] = round(close_val, 2)
                 change_pts = round(ltp - close_val, 2)
@@ -886,10 +1935,11 @@ class PaperTradeDaemon:
 
         # 3. Active Position Sub-Second Evaluation
         if self.active_trade:
-            self._evaluate_active_position_tick(symbol, ltp, now)
+            eval_sym = canon if canon in ("NIFTY", "NIFTY-I", "CRUDEOIL", "NATURALGAS", "BANKNIFTY", "SENSEX") else symbol
+            self._evaluate_active_position_tick(eval_sym, ltp, now)
 
         # 4. 1-Minute Candle Accumulation
-        if canon in ("NIFTY", "NIFTY-I", "CRUDEOIL", "NATURALGAS"):
+        if canon in ("NIFTY", "NIFTY-I", "CRUDEOIL", "NATURALGAS", "GOLD", "SENSEX"):
             self._accumulate_minute_bar(canon, ltp, int(tick.get("volume", 0) or 0), now)
 
     def _update_strength_meter(self, tick: Dict[str, Any], ltp: float):
@@ -932,104 +1982,328 @@ class PaperTradeDaemon:
             contract_sym = pos.get("contract", "")
             pos_sym = pos.get("symbol", "")
 
-            # MCX Commodity Position Evaluation
-            if pos.get("segment") == "MCX Commodity" or pos_sym in ("CRUDEOIL", "NATURALGAS"):
-                if symbol == contract_sym or symbol == pos_sym:
+            # MCX Bullion (Gold) Position Evaluation
+            if pos.get("segment") == "MCX Bullion" or pos_sym in ("GOLD", "GOLDM", "SILVER", "SILVERM"):
+                cfg = self.strategy_evaluator.GOLD_CONFIG
+                if symbol == pos_sym:
                     underlying_px = ltp
                     pos["current_underlying"] = underlying_px
                     trend = pos.get("trend", "BULLISH")
-                    u_entry = pos.get("entry_underlying", pos["entry_price"])
+                    u_entry = pos.get("entry_underlying", pos.get("spot_at_entry", underlying_px))
 
-                    if trend in ("BULLISH", "LONG", "CALL"):
-                        gain_u = round(underlying_px - u_entry, 2)
-                        pts_opt = round(gain_u * 0.55, 2)
+                    ex = self.strategy_evaluator.evaluate_gold_position_exit(
+                        entry_u=u_entry,
+                        direction=trend,
+                        trail_active=bool(pos.get("trail_active")),
+                        high_px=underlying_px,
+                        low_px=underlying_px,
+                        close_px=underlying_px,
+                        now=now,
+                        pos_overrides=pos,
+                    )
+                    if ex["trail_activated"]:
+                        pos["trail_active"] = True
+                        pos["sl_underlying"] = ex["new_sl_underlying"]
+                        pos["sl"] = round(pos["entry_price"] + ex["opt_trail_pts"], 2)
+                        logger.info(
+                            f"🛡️ [GOLD TRAILING SL ACTIVATED] Underlying gain +{ex['curr_u_gain']:.1f} pts "
+                            f">= {pos.get('trail_trig_u', cfg['trail_trig_u'])} pts. SL secured at ₹{pos['sl_underlying']:.2f} (+{ex['opt_trail_pts']} pts opt)"
+                        )
 
-                        # Trailing Trigger (+22 pts underlying move locks +3 pts option profit)
-                        if not pos.get("trail_active") and gain_u >= pos.get("trail_trig_u", 22.0):
-                            pos["trail_active"] = True
-                            pos["sl_underlying"] = round(u_entry + pos.get("trail_lock_u", 5.5), 2)
-                            pos["sl"] = round(pos["entry_price"] + pos.get("opt_trail_pts", 3.0), 2)
-                            logger.info(f"🛡️ [CRUDE TRAILING SL ACTIVATED] Underlying gain +{gain_u:.1f} pts >= {pos.get('trail_trig_u', 22.0)} pts. SL secured at ₹{pos['sl_underlying']:.2f} (+3 pts opt)")
-
-                        # Target Hit (+45 pts underlying move -> +25 pts option gain)
-                        if underlying_px >= pos.get("target_underlying", u_entry + 45.0):
-                            self._close_active_trade(
-                                reason="Target Hit (+25 pts Option)",
-                                exit_price=pos["entry_price"] + pos.get("opt_tgt_pts", 25.0),
-                                exit_time=now,
-                                opt_pts=pos.get("opt_tgt_pts", 25.0),
-                                trade_to_close=pos
-                            )
-                            continue
-                        # Stop Loss / Trailed SL Hit
-                        elif underlying_px <= pos.get("sl_underlying", u_entry - 22.0):
-                            opt_exit_pts = pos.get("opt_trail_pts", 3.0) if pos.get("trail_active") else -pos.get("opt_sl_pts", 12.0)
-                            reason = "Trailing SL Hit (+3 pts Option)" if pos.get("trail_active") else "Stop Loss Hit (-12 pts Option)"
-                            self._close_active_trade(
-                                reason=reason,
-                                exit_price=pos["entry_price"] + opt_exit_pts,
-                                exit_time=now,
-                                opt_pts=opt_exit_pts,
-                                trade_to_close=pos
-                            )
-                            continue
-                    else:  # Short (BEARISH / PUT)
-                        gain_u = round(u_entry - underlying_px, 2)
-                        pts_opt = round(gain_u * 0.55, 2)
-
-                        if not pos.get("trail_active") and gain_u >= pos.get("trail_trig_u", 22.0):
-                            pos["trail_active"] = True
-                            pos["sl_underlying"] = round(u_entry - pos.get("trail_lock_u", 5.5), 2)
-                            pos["sl"] = round(pos["entry_price"] + pos.get("opt_trail_pts", 3.0), 2)
-                            logger.info(f"🛡️ [CRUDE TRAILING SL ACTIVATED] Underlying gain +{gain_u:.1f} pts >= {pos.get('trail_trig_u', 22.0)} pts. SL secured at ₹{pos['sl_underlying']:.2f} (+3 pts opt)")
-
-                        if underlying_px <= pos.get("target_underlying", u_entry - 45.0):
-                            self._close_active_trade(
-                                reason="Target Hit (+25 pts Option)",
-                                exit_price=pos["entry_price"] + pos.get("opt_tgt_pts", 25.0),
-                                exit_time=now,
-                                opt_pts=pos.get("opt_tgt_pts", 25.0),
-                                trade_to_close=pos
-                            )
-                            continue
-                        elif underlying_px >= pos.get("sl_underlying", u_entry + 22.0):
-                            opt_exit_pts = pos.get("opt_trail_pts", 3.0) if pos.get("trail_active") else -pos.get("opt_sl_pts", 12.0)
-                            reason = "Trailing SL Hit (+3 pts Option)" if pos.get("trail_active") else "Stop Loss Hit (-12 pts Option)"
-                            self._close_active_trade(
-                                reason=reason,
-                                exit_price=pos["entry_price"] + opt_exit_pts,
-                                exit_time=now,
-                                opt_pts=opt_exit_pts,
-                                trade_to_close=pos
-                            )
-                            continue
-
-                    # Commodity Auto Square-Off at 23:25 IST
-                    if now.hour == 23 and now.minute >= 25:
+                    if ex["exit_reason"]:
+                        opt_exit_pts = ex["exit_opt_pts"]
                         self._close_active_trade(
-                            reason="23:25 EOD Square-Off",
-                            exit_price=pos["entry_price"] + pts_opt,
+                            reason=ex["exit_reason"],
+                            exit_price=pos["entry_price"] + opt_exit_pts,
+                            exit_time=now,
+                            opt_pts=opt_exit_pts,
+                            trade_to_close=pos
+                        )
+                        continue
+
+                    pts_opt = ex["est_opt_pts"]
+                    if not pos.get("has_live_option_tick"):
+                        pos["current_price"] = round(pos["entry_price"] + pts_opt, 2)
+                        pos["points_gained"] = pts_opt
+                        pos["points"] = pts_opt
+                        pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                elif symbol == contract_sym or symbol.replace(" ", "").upper() == contract_sym.replace(" ", "").upper() or symbol == pos.get("trading_symbol"):
+                    if self.strategy_evaluator.apply_live_option_tick_recalibration(pos, ltp, sl_pct=self.sl_pct, tgt_pct=self.tgt_pct):
+                        self.gold_blocked_capital = pos.get("blocked_margin", self.gold_blocked_capital)
+                        self.gold_available_capital = round(self.gold_capital - self.gold_blocked_capital, 2)
+                        logger.info(
+                            f"🔄 [PAPER GOLD RE-ANCHORED] {contract_sym} entry adjusted to first live tick ₹{ltp:.2f} | "
+                            f"TGT: ₹{pos['target']} | SL: ₹{pos['sl']}"
+                        )
+                        self.save_state()
+                        continue
+
+                    pos["has_live_option_tick"] = True
+                    pos["current_price"] = ltp
+                    pts_opt = round(ltp - pos["entry_price"], 2)
+                    pos["points_gained"] = pts_opt
+                    pos["points"] = pts_opt
+                    pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                    if pos.get("trail_active"):
+                        sl_level = pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
+                    else:
+                        sl_level = pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
+                    tgt_pts_val = pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])
+                    tgt_level = pos["entry_price"] + tgt_pts_val
+
+                    if ltp >= tgt_level:
+                        self._close_active_trade(
+                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
+                            exit_price=ltp,
                             exit_time=now,
                             opt_pts=pts_opt,
                             trade_to_close=pos
                         )
                         continue
+                    elif ltp <= sl_level:
+                        reason = f"Trailing SL Hit (+{pos.get('opt_trail_pts', cfg['opt_trail_pts']):.0f} pts Option)" if pos.get("trail_active") else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
+                        self._close_active_trade(
+                            reason=reason,
+                            exit_price=ltp,
+                            exit_time=now,
+                            opt_pts=pts_opt,
+                            trade_to_close=pos
+                        )
+                        continue
+                    pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+                    pos["buyer_strength"] = self.buyer_strength
+                    pos["seller_strength"] = self.seller_strength
 
-                    pos["current_price"] = round(pos["entry_price"] + pts_opt, 2)
+            # MCX Commodity Position Evaluation
+            elif pos.get("segment") == "MCX Commodity" or pos_sym in ("CRUDEOIL", "NATURALGAS"):
+                cfg = self.strategy_evaluator.CRUDE_CONFIG
+                if symbol == pos_sym:
+                    underlying_px = ltp
+                    pos["current_underlying"] = underlying_px
+                    trend = pos.get("trend", "BULLISH")
+                    u_entry = pos.get("entry_underlying", pos.get("spot_at_entry", underlying_px))
+
+                    if pos_sym == "CRUDEOIL" or pos.get("option_type") in ("CE", "PE"):
+                        ex = self.strategy_evaluator.evaluate_crude_position_exit(
+                            entry_u=u_entry,
+                            direction=trend,
+                            trail_active=bool(pos.get("trail_active")),
+                            high_px=underlying_px,
+                            low_px=underlying_px,
+                            close_px=underlying_px,
+                            now=now,
+                            pos_overrides=pos,
+                        )
+                        if ex["trail_activated"]:
+                            pos["trail_active"] = True
+                            pos["sl_underlying"] = ex["new_sl_underlying"]
+                            pos["sl"] = round(pos["entry_price"] + ex["opt_trail_pts"], 2)
+                            logger.info(
+                                f"🛡️ [CRUDE TRAILING SL ACTIVATED] Underlying gain +{ex['curr_u_gain']:.1f} pts "
+                                f">= {pos.get('trail_trig_u', cfg['trail_trig_u'])} pts. SL secured at ₹{pos['sl_underlying']:.2f} (+3 pts opt)"
+                            )
+
+                        if ex["exit_reason"]:
+                            opt_exit_pts = ex["exit_opt_pts"]
+                            self._close_active_trade(
+                                reason=ex["exit_reason"],
+                                exit_price=pos["entry_price"] + opt_exit_pts,
+                                exit_time=now,
+                                opt_pts=opt_exit_pts,
+                                trade_to_close=pos
+                            )
+                            continue
+
+                        pts_opt = ex["est_opt_pts"]
+                    else:
+                        # Non-option commodity fallback (e.g. NATURALGAS futures)
+                        pts_opt = round((underlying_px - u_entry) if trend in ("BULLISH", "LONG", "CALL") else (u_entry - underlying_px), 2)
+                        is_bull = trend in ("BULLISH", "LONG", "CALL")
+                        if (is_bull and underlying_px >= pos.get("target", u_entry + 5.0)) or (not is_bull and underlying_px <= pos.get("target", u_entry - 5.0)):
+                            self._close_active_trade(reason="Target Hit", exit_price=underlying_px, exit_time=now, trade_to_close=pos)
+                            continue
+                        if (is_bull and underlying_px <= pos.get("sl", u_entry - 2.5)) or (not is_bull and underlying_px >= pos.get("sl", u_entry + 2.5)):
+                            self._close_active_trade(reason="Stop Loss Hit", exit_price=underlying_px, exit_time=now, trade_to_close=pos)
+                            continue
+                        if self.strategy_evaluator.is_crude_eod_squareoff(now):
+                            self._close_active_trade(reason="23:25 EOD Square-Off", exit_price=underlying_px, exit_time=now, trade_to_close=pos)
+                            continue
+
+                    if not pos.get("has_live_option_tick"):
+                        pos["current_price"] = round(pos["entry_price"] + pts_opt, 2)
+                        pos["points_gained"] = pts_opt
+                        pos["points"] = pts_opt
+                        pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                elif symbol == contract_sym or symbol.replace(" ", "").upper() == contract_sym.replace(" ", "").upper() or symbol == pos.get("trading_symbol"):
+                    if self.strategy_evaluator.apply_live_option_tick_recalibration(pos, ltp, sl_pct=self.sl_pct, tgt_pct=self.tgt_pct):
+                        self.commodity_blocked_capital = pos.get("blocked_margin", self.commodity_blocked_capital)
+                        self.commodity_available_capital = round(self.commodity_capital - self.commodity_blocked_capital, 2)
+                        logger.info(
+                            f"🔄 [PAPER MCX RE-ANCHORED] {contract_sym} entry adjusted to first live tick ₹{ltp:.2f} | "
+                            f"TGT: ₹{pos['target']} | SL: ₹{pos['sl']}"
+                        )
+                        self.save_state()
+                        continue
+
+                    pos["has_live_option_tick"] = True
+                    pos["current_price"] = ltp
+                    pts_opt = round(ltp - pos["entry_price"], 2)
                     pos["points_gained"] = pts_opt
                     pos["points"] = pts_opt
+                    pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                    # Option-level SL / Target checks using SSOT constants
+                    if pos.get("trail_active"):
+                        sl_level = pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
+                    else:
+                        sl_level = pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
+                    tgt_pts_val = pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])
+                    tgt_level = pos["entry_price"] + tgt_pts_val
+
+                    if ltp >= tgt_level:
+                        self._close_active_trade(
+                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
+                            exit_price=ltp,
+                            exit_time=now,
+                            opt_pts=pts_opt,
+                            trade_to_close=pos
+                        )
+                        continue
+                    elif ltp <= sl_level:
+                        reason = "Trailing SL Hit (+3 pts Option)" if pos.get("trail_active") else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
+                        self._close_active_trade(
+                            reason=reason,
+                            exit_price=ltp,
+                            exit_time=now,
+                            opt_pts=pts_opt,
+                            trade_to_close=pos
+                        )
+                        continue
+                    pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+                    pos["buyer_strength"] = self.buyer_strength
+                    pos["seller_strength"] = self.seller_strength
+            elif pos_sym in ("SENSEX", "BSESEN") or "SENSEX" in contract_sym or "BSESEN" in contract_sym or pos.get("segment") == "BSE Cash & F&O":
+                cfg = self.strategy_evaluator.SENSEX_CONFIG
+                if symbol in ("SENSEX", "BSESEN"):
+                    underlying_px = ltp
+                    pos["current_underlying"] = underlying_px
+                    trend = pos.get("trend", "BULLISH")
+                    u_entry = pos.get("entry_underlying", pos.get("spot_at_entry", underlying_px))
+
+                    ex = self.strategy_evaluator.evaluate_sensex_position_exit(
+                        entry_u=u_entry,
+                        direction=trend,
+                        trail_active=bool(pos.get("trail_active")),
+                        high_px=underlying_px,
+                        low_px=underlying_px,
+                        close_px=underlying_px,
+                        now=now,
+                        pos_overrides=pos,
+                    )
+                    if ex["trail_activated"]:
+                        pos["trail_active"] = True
+                        pos["sl_underlying"] = ex["new_sl_underlying"]
+                        pos["sl"] = round(pos["entry_price"] + ex["opt_trail_pts"], 2)
+                        logger.info(
+                            f"🛡️ [SENSEX TRAILING SL ACTIVATED] Underlying gain +{ex['curr_u_gain']:.1f} pts "
+                            f">= {pos.get('trail_trig_u', cfg['trail_trig_u'])} pts. SL secured at ₹{pos['sl_underlying']:.2f} (+{ex['opt_trail_pts']} pts opt)"
+                        )
+
+                    if ex["exit_reason"]:
+                        opt_exit_pts = ex["exit_opt_pts"]
+                        self._close_active_trade(
+                            reason=ex["exit_reason"],
+                            exit_price=pos["entry_price"] + opt_exit_pts,
+                            exit_time=now,
+                            opt_pts=opt_exit_pts,
+                            trade_to_close=pos
+                        )
+                        continue
+
+                    pts_opt = ex["est_opt_pts"]
+                    if not pos.get("has_live_option_tick"):
+                        pos["current_price"] = round(pos["entry_price"] + pts_opt, 2)
+                        pos["points_gained"] = pts_opt
+                        pos["points"] = pts_opt
+                        pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                elif symbol == contract_sym or symbol.replace(" ", "").upper() == contract_sym.replace(" ", "").upper() or symbol == pos.get("trading_symbol"):
+                    if self.strategy_evaluator.apply_live_option_tick_recalibration(pos, ltp, sl_pct=self.sl_pct, tgt_pct=self.tgt_pct):
+                        self.equity_blocked_capital = pos.get("blocked_margin", self.equity_blocked_capital)
+                        self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
+                        logger.info(
+                            f"🔄 [PAPER SENSEX RE-ANCHORED] {contract_sym} entry adjusted to first live tick ₹{ltp:.2f} | "
+                            f"TGT: ₹{pos['target']} | SL: ₹{pos['sl']}"
+                        )
+                        self.save_state()
+                        continue
+
+                    pos["has_live_option_tick"] = True
+                    pos["current_price"] = ltp
+                    pts_opt = round(ltp - pos["entry_price"], 2)
+                    pos["points_gained"] = pts_opt
+                    pos["points"] = pts_opt
+                    pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+                    if pos.get("trail_active"):
+                        sl_level = pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
+                    else:
+                        sl_level = pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
+                    tgt_pts_val = pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])
+                    tgt_level = pos["entry_price"] + tgt_pts_val
+
+                    if ltp >= tgt_level:
+                        self._close_active_trade(
+                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
+                            exit_price=ltp,
+                            exit_time=now,
+                            opt_pts=pts_opt,
+                            trade_to_close=pos
+                        )
+                        continue
+                    elif ltp <= sl_level:
+                        reason = f"Trailing SL Hit (+{cfg['opt_trail_pts']:.0f} pts Option)" if pos.get("trail_active") else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
+                        self._close_active_trade(
+                            reason=reason,
+                            exit_price=ltp,
+                            exit_time=now,
+                            opt_pts=pts_opt,
+                            trade_to_close=pos
+                        )
+                        continue
                     pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
                     pos["buyer_strength"] = self.buyer_strength
                     pos["seller_strength"] = self.seller_strength
             else:
                 # Option LTP update for Equity / NIFTY
                 opt_ltp = pos.get("current_price", pos["entry_price"])
-                if symbol == contract_sym:
+                if symbol == contract_sym or symbol.replace(" ", "").upper() == contract_sym.replace(" ", "").upper() or symbol == pos.get("trading_symbol"):
+                    if self.strategy_evaluator.apply_live_option_tick_recalibration(pos, ltp, sl_pct=self.sl_pct, tgt_pct=self.tgt_pct):
+                        self.equity_blocked_capital = pos.get("blocked_margin", self.equity_blocked_capital)
+                        self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
+                        logger.info(
+                            f"🔄 [PAPER EQUITY RE-ANCHORED] {contract_sym} entry adjusted to first live tick ₹{ltp:.2f} | "
+                            f"TGT: ₹{pos['target']} | SL: ₹{pos['sl']}"
+                        )
+                        self.save_state()
+                        continue
+                    pos["has_live_option_tick"] = True
+                    pos["last_real_option_tick"] = now.isoformat()
                     opt_ltp = ltp
                 elif symbol in ("NIFTY", "NIFTY 50"):
-                    spot_diff = ltp - pos.get("spot_at_entry", ltp)
-                    delta = 0.55 if pos.get("trend") == "BULLISH" else -0.55
-                    opt_ltp = max(5.0, round(pos["entry_price"] + spot_diff * delta, 2))
+                    # Spot tick: check live bus for real option contract price if available
+                    from trading_engine.web.contract_data_manager import get_live_price_from_bus
+                    bus_px = get_live_price_from_bus(contract_sym)
+                    if bus_px and float(bus_px) > 0:
+                        pos["has_live_option_tick"] = True
+                        pos["last_real_option_tick"] = now.isoformat()
+                        opt_ltp = float(bus_px)
+                    else:
+                        # Strictly NEVER overwrite real option price with naive delta approximation
+                        continue
                 else:
                     continue
 
@@ -1040,9 +2314,52 @@ class PaperTradeDaemon:
                 pos["buyer_strength"] = self.buyer_strength
                 pos["seller_strength"] = self.seller_strength
 
-                # Check Stop Loss Hit
+                # Unified 3-Stage Trailing Stop Ladder (Single Source of Truth aligned with Backtest TradeLifecycleManager)
+                pos["peak_price"] = max(pos.get("peak_price", pos["entry_price"]), opt_ltp)
+                gain_from_entry = pos["peak_price"] - pos["entry_price"]
+                entry_px = pos["entry_price"]
+
+                # Scale trailing thresholds dynamically for lower-premium options (<= 40)
+                if entry_px <= 40.0:
+                    be_thresh = max(2.0, round(entry_px * 0.18, 2))
+                    be_lock = max(0.5, round(entry_px * 0.08, 2))
+                    p2_thresh = max(3.0, round(entry_px * 0.25, 2))
+                    p2_lock = max(1.5, round(entry_px * 0.16, 2))
+                    peak_trail_dist = max(1.5, round(entry_px * 0.12, 2))
+                    stage3_thresh = p2_thresh + 3.0
+                else:
+                    be_thresh = 10.0
+                    be_lock = 2.0
+                    p2_thresh = 16.0
+                    p2_lock = 10.0
+                    peak_trail_dist = 8.0
+                    stage3_thresh = 26.0
+
+                # Stage 1: Break-Even Lock (+10 pts gain locks +2.0 pts profit)
+                if pos.get("trailing_stage", 0) < 1 and gain_from_entry >= be_thresh:
+                    pos["trailing_stage"] = 1
+                    pos["trail_active"] = True
+                    pos["sl"] = max(pos["sl"], round(entry_px + be_lock, 2))
+                    logger.info(f"🛡️ [STAGE 1 BE-LOCK] {contract_sym} gain +{gain_from_entry:.1f} pts. SL moved to ₹{pos['sl']:.2f}")
+
+                # Stage 2: Profit Lock (+16 pts gain locks +10.0 pts profit)
+                if pos.get("trailing_stage", 0) < 2 and gain_from_entry >= p2_thresh:
+                    pos["trailing_stage"] = 2
+                    pos["trail_active"] = True
+                    pos["sl"] = max(pos["sl"], round(entry_px + p2_lock, 2))
+                    logger.info(f"🛡️ [STAGE 2 PROFIT-LOCK] {contract_sym} gain +{gain_from_entry:.1f} pts. SL moved to ₹{pos['sl']:.2f}")
+
+                # Stage 3: Peak Trailing (+26 pts gain trails 8.0 pts behind peak price)
+                if gain_from_entry >= stage3_thresh:
+                    pos["trailing_stage"] = 3
+                    pos["trail_active"] = True
+                    trailing_level = round(pos["peak_price"] - peak_trail_dist, 2)
+                    pos["sl"] = max(pos["sl"], trailing_level)
+
+                # Check Stop Loss Hit / Trailing SL Hit
                 if opt_ltp <= pos["sl"]:
-                    self._close_active_trade(reason="Stop Loss Hit", exit_price=pos["sl"], exit_time=now, trade_to_close=pos)
+                    reason = f"Trailing SL Hit (+{pos['points_gained']:.2f} pts)" if pos.get("trail_active") else "Stop Loss Hit"
+                    self._close_active_trade(reason=reason, exit_price=pos["sl"], exit_time=now, trade_to_close=pos)
                     continue
 
                 # Check Target Hit
@@ -1056,86 +2373,169 @@ class PaperTradeDaemon:
                     continue
 
     def _accumulate_minute_bar(self, symbol: str, ltp: float, volume: int, now: datetime):
-        """Rolls incoming ticks into 1-minute OHLCV candles."""
+        """Rolls incoming ticks into 1-minute OHLCV candles with strict thread-safe bar-close gating."""
         minute_key = now.strftime("%Y-%m-%d %H:%M:00")
-        current_bar = self.forming_bars.get(symbol)
+        closed_bar = None
+        gap_bars: List[Dict[str, Any]] = []
 
-        if not current_bar:
-            self.forming_bars[symbol] = {
-                "timestamp": minute_key,
-                "open": ltp, "high": ltp, "low": ltp, "close": ltp,
-                "volume": volume, "symbol": symbol
-            }
-        elif current_bar["timestamp"] != minute_key:
-            # Finalize previous 1-minute candle
-            closed_bar = current_bar.copy()
-            self._on_minute_candle_close(symbol, closed_bar, now)
+        with self._bar_lock:
+            current_bar = self.forming_bars.get(symbol)
+            if not current_bar:
+                self.forming_bars[symbol] = {
+                    "timestamp": minute_key,
+                    "open": ltp, "high": ltp, "low": ltp, "close": ltp,
+                    "volume": volume, "symbol": symbol
+                }
+            elif current_bar["timestamp"] != minute_key:
+                # Finalize previous 1-minute candle and immediately advance forming_bars inside the lock
+                # to prevent concurrent tick threads from double-closing the same candle.
+                closed_bar = current_bar.copy()
+                self.forming_bars[symbol] = {
+                    "timestamp": minute_key,
+                    "open": ltp, "high": ltp, "low": ltp, "close": ltp,
+                    "volume": volume, "symbol": symbol
+                }
+                # Fill any missed minutes with flat candles to maintain clean time series on tick dropouts
+                try:
+                    prev_dt = datetime.strptime(closed_bar["timestamp"], "%Y-%m-%d %H:%M:00")
+                    curr_dt = datetime.strptime(minute_key, "%Y-%m-%d %H:%M:00")
+                    gap_mins = int((curr_dt - prev_dt).total_seconds() // 60)
+                    if 1 < gap_mins <= 5:
+                        for m in range(1, gap_mins):
+                            g_ts = (prev_dt + timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M:00")
+                            gap_bars.append({
+                                "timestamp": g_ts,
+                                "open": closed_bar["close"],
+                                "high": closed_bar["close"],
+                                "low": closed_bar["close"],
+                                "close": closed_bar["close"],
+                                "volume": 0,
+                                "symbol": symbol
+                            })
+                except Exception:
+                    pass
+            else:
+                current_bar["high"] = max(current_bar["high"], ltp)
+                current_bar["low"] = min(current_bar["low"], ltp)
+                current_bar["close"] = ltp
+                current_bar["volume"] = max(current_bar["volume"], volume)
 
-            # Fill any missed minutes with flat candles to maintain clean time series on tick dropouts
+        if closed_bar is not None:
+            self._on_minute_candle_close(symbol, closed_bar, now, gap_bars=gap_bars)
+
+    def _update_symbol_ml_score(self, symbol: str):
+        """Calculates and updates real-time ML score metrics in self.indices for the symbol."""
+        if not hasattr(self, "indices"):
+            return
+        canon = "NIFTY" if symbol in ("NIFTY", "NIFTY 50", "NIFTY-I") else ("SENSEX" if symbol in ("SENSEX", "BSESEN") else ("CRUDEOIL" if symbol in ("CRUDEOIL", "CRUDE") else ("GOLD" if symbol in ("GOLD", "GOLDM") else symbol)))
+        if canon not in ("NIFTY", "SENSEX", "CRUDEOIL", "GOLD", "NATURALGAS", "BANKNIFTY"):
+            return
+
+        bars = self.bar_history.get(canon) or self.bar_history.get(symbol) or []
+        fut_bars = self.bar_history.get("NIFTY-I") if canon == "NIFTY" else None
+        if hasattr(self.strategy_evaluator, "evaluate_ml_diagnostics"):
             try:
-                prev_dt = datetime.strptime(closed_bar["timestamp"], "%Y-%m-%d %H:%M:00")
-                curr_dt = datetime.strptime(minute_key, "%Y-%m-%d %H:%M:00")
-                gap_mins = int((curr_dt - prev_dt).total_seconds() // 60)
-                if 1 < gap_mins <= 5:
-                    for m in range(1, gap_mins):
-                        g_ts = (prev_dt + timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M:00")
-                        flat_b = {
-                            "timestamp": g_ts,
-                            "open": closed_bar["close"],
-                            "high": closed_bar["close"],
-                            "low": closed_bar["close"],
-                            "close": closed_bar["close"],
-                            "volume": 0,
-                            "symbol": symbol
-                        }
-                        if symbol in self.bar_history:
-                            self.bar_history[symbol].append(flat_b)
-                            if len(self.bar_history[symbol]) > 1000:
-                                self.bar_history[symbol].pop(0)
-            except Exception:
-                pass
+                diag = self.strategy_evaluator.evaluate_ml_diagnostics(canon, bars, fut_bars=fut_bars)
+                targets = [canon]
+                if canon == "NIFTY" and "NIFTY-I" in self.indices:
+                    targets.append("NIFTY-I")
+                for tgt in targets:
+                    if tgt in self.indices:
+                        self.indices[tgt]["ml_score"] = diag.get("score")
+                        self.indices[tgt]["ml_pct"] = diag.get("prob_pct")
+                        self.indices[tgt]["ml_direction"] = diag.get("direction")
+                        self.indices[tgt]["ml_setup"] = diag.get("setup")
+                        self.indices[tgt]["ml_threshold"] = diag.get("threshold_pct")
+                        self.indices[tgt]["is_armed_signal"] = diag.get("is_armed_signal", False)
+                        self.indices[tgt]["ml_p_bull"] = diag.get("p_bull")
+                        self.indices[tgt]["ml_p_bear"] = diag.get("p_bear")
+                        self.indices[tgt]["ml_p_chop"] = diag.get("p_chop")
+                        self.indices[tgt]["checklist"] = diag.get("checklist", [])
+                        self.indices[tgt]["checklist_satisfied"] = diag.get("checklist_satisfied", 0)
+                        self.indices[tgt]["checklist_total"] = diag.get("checklist_total", 7)
+            except Exception as e:
+                logger.debug(f"PaperTradeDaemon: ML score update error for {symbol}: {e}")
 
-            # Start new candle
-            self.forming_bars[symbol] = {
-                "timestamp": minute_key,
-                "open": ltp, "high": ltp, "low": ltp, "close": ltp,
-                "volume": volume, "symbol": symbol
-            }
-        else:
-            current_bar["high"] = max(current_bar["high"], ltp)
-            current_bar["low"] = min(current_bar["low"], ltp)
-            current_bar["close"] = ltp
-            current_bar["volume"] = max(current_bar["volume"], volume)
-
-    def _on_minute_candle_close(self, symbol: str, bar: Dict[str, Any], now: datetime):
-        """Invoked when a 1-minute bar closes. Evaluates strategy entry signals."""
-        if symbol not in self.bar_history:
-            self.bar_history[symbol] = []
-        self.bar_history[symbol].append(bar)
-        if len(self.bar_history[symbol]) > 1000:
-            self.bar_history[symbol].pop(0)
+    def _on_minute_candle_close(self, symbol: str, bar: Dict[str, Any], now: datetime, gap_bars: Optional[List[Dict[str, Any]]] = None):
+        """Invoked once per unique closed 1-minute bar. Evaluates strategy entry signals."""
+        with self._bar_lock:
+            if symbol not in self.bar_history:
+                self.bar_history[symbol] = []
+            # Strictly prevent duplicate bar timestamps in history
+            if self.bar_history[symbol] and self.bar_history[symbol][-1].get("timestamp") == bar.get("timestamp"):
+                return
+            self.bar_history[symbol].append(bar)
+            if gap_bars:
+                for fb in gap_bars:
+                    if not self.bar_history[symbol] or self.bar_history[symbol][-1].get("timestamp") != fb.get("timestamp"):
+                        self.bar_history[symbol].append(fb)
+            while len(self.bar_history[symbol]) > 1000:
+                self.bar_history[symbol].pop(0)
 
         # Log candle close for operational visibility
-        if symbol in ("NIFTY", "NIFTY 50", "CRUDEOIL", "NATURALGAS"):
+        if symbol in ("NIFTY", "NIFTY 50", "CRUDEOIL", "NATURALGAS", "GOLD", "GOLDM", "SENSEX", "BSESEN"):
             logger.info(f"📊 [1-MIN BAR CLOSED] {symbol} @ {now.strftime('%H:%M:%S')} | O:{bar['open']} H:{bar['high']} L:{bar['low']} C:{bar['close']} | History: {len(self.bar_history[symbol])} bars")
+
+        # Update Real-time ML Diagnostics on Instrument Card
+        self._update_symbol_ml_score(symbol)
+
+        # Handle Gold / Bullion Entry Evaluation
+        if symbol in ("GOLD", "GOLDM", "SILVER", "SILVERM"):
+            if not getattr(self, "gold_trading_enabled", False):
+                return
+            if not self.is_market_open("MCX Bullion"):
+                return
+            if not (hasattr(self.strategy_evaluator, "is_gold_entry_window_open") and self.strategy_evaluator.is_gold_entry_window_open(now)) and not (hasattr(self.strategy_evaluator, "can_enter_gold") and self.strategy_evaluator.can_enter_gold(now)):
+                return
+
+            # Blocked Time Slots Gating
+            if self._is_time_in_slot(now, getattr(self, "gold_blocked_time_slots", [])):
+                return
+
+            # Segment-specific active position check: do not enter if gold trade is already active
+            if hasattr(self, "active_trades") and "gold" in self.active_trades:
+                return
+
+            # Cooldown Gating: canonical 15-minute cooldown
+            cooldown_secs = self.strategy_evaluator.GOLD_CONFIG["cooldown_seconds"]
+            if getattr(self, "last_gold_exit_time", None):
+                secs_since = (now - self.last_gold_exit_time).total_seconds()
+                if secs_since < cooldown_secs:
+                    return
+
+            # Dynamic Gold Trade Gating (Profit: unlimited | 2-Loss: 2.0h pause | 3-Loss: stop)
+            today_str = now.strftime("%Y-%m-%d")
+            allowed, reason, gold_status = self.check_gold_dynamic_trade_allowed(now, today_str)
+            if not allowed:
+                logger.debug(f"PaperDaemon: Gold trade gated: {reason}")
+                return
+
+            self._evaluate_gold_strategy_signal(symbol, now)
+            return
 
         # Handle Commodity Entry Evaluation
         if symbol in ("CRUDEOIL", "NATURALGAS"):
-            # Commodity Market Hours Gating: MCX market must be open (09:00 - 23:30 IST)
+            if not getattr(self, "commodity_trading_enabled", True):
+                return
+            # Commodity Market Hours Gating: MCX open + canonical CRUDE entry window (09:15 - 23:10 IST)
             if not self.is_market_open("MCX Commodity"):
                 return
-            # Cutoff: no new commodity entries after 23:15 IST
-            if now.hour > 23 or (now.hour == 23 and now.minute >= 15):
+            if not self.strategy_evaluator.is_crude_entry_window_open(now):
+                return
+
+            # Blocked Time Slots Gating
+            if self._is_time_in_slot(now, getattr(self, "commodity_blocked_time_slots", [])):
                 return
 
             # Segment-specific active position check: do not enter if commodity trade is already active
             if hasattr(self, "active_trades") and "commodity" in self.active_trades:
                 return
 
-            # Cooldown Gating: at least 15 minutes since last crude exit
+            # Cooldown Gating: canonical 15-minute cooldown (shared with backtest)
+            cooldown_secs = self.strategy_evaluator.CRUDE_CONFIG["cooldown_seconds"]
             if self.last_crude_exit_time:
-                mins_since = (now - self.last_crude_exit_time).total_seconds() / 60.0
-                if mins_since < 15.0:
+                secs_since = (now - self.last_crude_exit_time).total_seconds()
+                if secs_since < cooldown_secs:
                     return
 
             # Dynamic Commodity Trade Gating (Profit: unlimited | 2-Loss: 2.5h pause | 3-Loss: stop)
@@ -1148,8 +2548,35 @@ class PaperTradeDaemon:
             self._evaluate_commodity_strategy_signal(symbol, now)
             return
 
+        # Handle BSE SENSEX Entry Evaluation
+        if symbol in ("SENSEX", "BSESEN"):
+            if not getattr(self, "equity_trading_enabled", True):
+                return
+            if not self.is_market_open("BSE Cash"):
+                return
+            if not self.strategy_evaluator.is_sensex_entry_window_open(now):
+                return
+            if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
+                return
+            if hasattr(self, "active_trades") and "equity" in self.active_trades:
+                return
+            if self.last_equity_exit_time:
+                mins_since = (now - self.last_equity_exit_time).total_seconds() / 60.0
+                if mins_since < 15.0:
+                    return
+            today_str = now.strftime("%Y-%m-%d")
+            allowed, reason, idx_status = self.check_index_dynamic_trade_allowed(now, today_str)
+            if not allowed:
+                logger.debug(f"PaperDaemon: SENSEX trade gated: {reason}")
+                return
+            self._evaluate_sensex_strategy_signal(symbol, now)
+            return
+
         # Only evaluate strategy entries on primary benchmark candle close (avoids duplicate signals on futures candle close)
         if symbol not in ("NIFTY", "NIFTY 50"):
+            return
+
+        if not getattr(self, "equity_trading_enabled", True):
             return
 
         # Pre-Market & Regular Hours Gating: NSE market must be open (09:15 - 15:30 IST)
@@ -1160,15 +2587,9 @@ class PaperTradeDaemon:
         if hasattr(self, "active_trades") and "equity" in self.active_trades:
             return
 
-        # Gating 1: Blocked Time Slots (e.g. 09:15 to 10:05 opening volatility noise filter)
-        hm = now.strftime("%H:%M")
-        for slot in self.blocked_time_slots:
-            if isinstance(slot, (list, tuple)) and len(slot) >= 2:
-                if slot[0] <= hm < slot[1]:
-                    return
-            elif isinstance(slot, dict) and "start" in slot and "end" in slot:
-                if slot["start"] <= hm < slot["end"]:
-                    return
+        # Gating 1: Blocked Time Slots (independent Index blocked time window)
+        if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
+            return
 
         # Gating 2: Market Close Gating (no new trades after 15:10 IST)
         if now.hour > 15 or (now.hour == 15 and now.minute >= 10):
@@ -1180,12 +2601,11 @@ class PaperTradeDaemon:
             if mins_since < 15.0:
                 return
 
-        # Gating 4: Max Trades Per Day Gating (Index-specific limit + total cap)
+        # Gating 4: Dynamic Index Trade Gating (Profit: unlimited | 2-Loss: lockdown | 3-Loss: stop)
         today_str = now.strftime("%Y-%m-%d")
-        idx_cnt, comm_cnt, tot_cnt = self.get_today_trade_counts(today_str)
-        if self.max_trades_index > 0 and idx_cnt >= self.max_trades_index:
-            return
-        if self.max_trades_per_day > 0 and tot_cnt >= self.max_trades_per_day:
+        allowed, reason, idx_status = self.check_index_dynamic_trade_allowed(now, today_str)
+        if not allowed:
+            logger.debug(f"PaperDaemon: Index trade gated: {reason}")
             return
 
         # Evaluate Strategy Setup
@@ -1199,6 +2619,20 @@ class PaperTradeDaemon:
         if sig:
             logger.info(f"🎯 [STRATEGY SIGNAL DETECTED] Setup: {sig.strategy_name} | Direction: {sig.direction} | Spot: {sig.spot_price:.2f} | Prob: {sig.probability_pct}")
             self._open_paper_trade(
+                direction=sig.direction,
+                strategy_name=sig.strategy_name,
+                probability=sig.probability_pct,
+                spot_price=sig.spot_price,
+                now=now
+            )
+
+    def _evaluate_sensex_strategy_signal(self, symbol: str, now: datetime):
+        """Evaluates Dual XGBoost + Macro setups for BSE SENSEX via Unified Strategy Evaluator."""
+        bars = self.bar_history.get(symbol) or self.bar_history.get("SENSEX") or []
+        sig = self.strategy_evaluator.evaluate_sensex(bars)
+        if sig:
+            logger.info(f"🎯 [SENSEX SIGNAL DETECTED] Setup: {sig.strategy_name} | Direction: {sig.direction} | Spot: {sig.spot_price:.2f} | Prob: {sig.probability_pct}")
+            self._open_sensex_paper_trade(
                 direction=sig.direction,
                 strategy_name=sig.strategy_name,
                 probability=sig.probability_pct,
@@ -1231,70 +2665,55 @@ class PaperTradeDaemon:
         current_price: float,
         now: datetime
     ):
-        """Constructs Dynamic CRUDE Option contract with 7% compounding and margin reservation."""
+        """Constructs Dynamic MCX Option contract with 7% compounding and segregated margin reservation."""
+        # Guard Gold/Bullion against entry when gold_trading_enabled is False
+        if any(k in str(symbol or "").upper() for k in ("GOLD", "SILVER")) and not getattr(self, "gold_trading_enabled", False):
+            logger.info(f"⛔ [GOLD TRADING DISABLED] Skipping paper entry for {symbol} (No trading on Gold).")
+            return
+        if not getattr(self, "commodity_trading_enabled", True) and symbol in ("CRUDEOIL", "NATURALGAS"):
+            return
         lot_size = 100 if symbol == "CRUDEOIL" else (1250 if symbol == "NATURALGAS" else 100)
 
         if symbol == "CRUDEOIL":
-            # Target / SL based on backtested 1-Hour Trend model
-            # Underlying Target: +45 pts (Option Target: +25 pts = +₹2,500/lot)
-            # Underlying SL: -22 pts (Option SL: -12 pts = -₹1,200/lot)
-            tgt_u = 45.0
-            sl_u = 22.0
-            opt_tgt_pts = 25.0
-            opt_sl_pts = 12.0
-            opt_trail_pts = 3.0
-
-            from trading_engine.quant_core.option_pricing import (
-                get_canonical_contract_info,
-                estimate_option_premium,
-                calculate_realistic_lots_and_margin
-            )
-
-            contract_info = get_canonical_contract_info("CRUDEOIL", current_price, direction, now)
-            atm_strike = contract_info["strike"]
-            opt_type = contract_info["option_type"]
-            contract_sym = contract_info["display_symbol"]
-            lot_size = contract_info["lot_size"]
-
-            # Authoritative pricing: Live broker quote or Black-76 commodity model
-            est_prem, pricing_source = estimate_option_premium(
-                underlying="CRUDEOIL",
-                underlying_price=current_price,
-                strike=atm_strike,
-                option_type=opt_type,
-                current_dt=now,
-                broker_adapter=getattr(self, "broker_adapter", None)
-            )
-
-            lots, units, required_margin, allowed, reason = calculate_realistic_lots_and_margin(
+            feed_adapter = None
+            adapters_map = getattr(self, "broker_adapters", None)
+            if isinstance(adapters_map, dict) and adapters_map:
+                from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+                feed_adapter = adapters_map.get(get_feed_broker_for_symbol("CRUDEOIL"))
+            if feed_adapter is None:
+                feed_adapter = getattr(self, "broker_adapter", None)
+            from trading_engine.adapters.broker_router import get_require_real_live_pricing
+            strict_real = bool(feed_adapter and getattr(feed_adapter, "is_connected", False) and get_require_real_live_pricing())
+            plan = self.strategy_evaluator.build_crude_entry_plan(
+                spot_price=current_price,
+                direction=direction,
+                now=now,
                 capital=self.commodity_capital,
                 available_capital=self.commodity_available_capital,
-                option_premium=est_prem,
-                lot_size=lot_size,
                 risk_pct=self.risk_pct,
-                opt_sl_pts=opt_sl_pts,
-                brokerage_per_lot=90.0,
-                max_lots=50
+                broker_adapter=feed_adapter,
+                use_live_bus=True,
+                require_real_data=strict_real,
             )
-
-            if not allowed:
+            if not plan["allowed"]:
                 logger.warning(
-                    f"❌ [COMMODITY PAPER TRADE ABORTED] {reason} "
-                    f"Required Margin: ₹{required_margin:,.2f}, Available: ₹{self.commodity_available_capital:,.2f}"
+                    f"❌ [COMMODITY PAPER TRADE ABORTED] {plan['reason']} "
+                    f"Required Margin: ₹{plan['required_margin']:,.2f}, Available: ₹{self.commodity_available_capital:,.2f}"
                 )
                 return
 
-            self.commodity_blocked_capital = required_margin
+            self.commodity_blocked_capital = plan["required_margin"]
             self.commodity_available_capital = round(self.commodity_capital - self.commodity_blocked_capital, 2)
 
-            if direction == "CALL":
-                target_px = round(current_price + tgt_u, 2)
-                sl_px = round(current_price - sl_u, 2)
-                trend_str = "BULLISH"
-            else:
-                target_px = round(current_price - tgt_u, 2)
-                sl_px = round(current_price + sl_u, 2)
-                trend_str = "BEARISH"
+            contract_sym = plan["contract_symbol"]
+            est_prem = plan["est_prem"]
+            target_px = plan["target_underlying"]
+            sl_px = plan["sl_underlying"]
+            trend_str = "BULLISH" if direction == "CALL" else "BEARISH"
+            lots = plan["lots"]
+            units = plan["units"]
+            required_margin = plan["required_margin"]
+            pricing_source = plan["pricing_source"]
 
             trade_id = f"PTR_MCX_{now.strftime('%Y%m%d_%H%M%S')}"
             self.active_trade = {
@@ -1306,11 +2725,11 @@ class PaperTradeDaemon:
                 "day": now.strftime("%A"),
                 "symbol": symbol,
                 "contract": contract_sym,
-                "canonical_symbol": contract_info.get("exchange_symbol", contract_sym),
-                "expiry_date": contract_info.get("expiry_date"),
+                "canonical_symbol": plan["canonical_symbol"],
+                "expiry_date": plan["expiry_date"],
                 "pricing_source": pricing_source,
-                "strike": atm_strike,
-                "option_type": opt_type,
+                "strike": plan["strike"],
+                "option_type": plan["option_type"],
                 "trend": trend_str,
                 "entry_price": est_prem,
                 "entry_underlying": current_price,
@@ -1323,18 +2742,18 @@ class PaperTradeDaemon:
                 "units": units,
                 "quantity": units,
                 "blocked_margin": required_margin,
-                "target": round(est_prem + opt_tgt_pts, 2),
-                "sl": round(est_prem - opt_sl_pts, 2),
+                "target": plan["target_opt"],
+                "sl": plan["sl_opt"],
                 "target_underlying": target_px,
                 "sl_underlying": sl_px,
-                "tgt_u": tgt_u,
-                "sl_u": sl_u,
-                "trail_trig_u": 22.0,
-                "trail_lock_u": 5.5,
+                "tgt_u": plan["tgt_u"],
+                "sl_u": plan["sl_u"],
+                "trail_trig_u": plan["trail_trig_u"],
+                "trail_lock_u": plan["trail_lock_u"],
                 "trail_active": False,
-                "opt_tgt_pts": opt_tgt_pts,
-                "opt_sl_pts": opt_sl_pts,
-                "opt_trail_pts": opt_trail_pts,
+                "opt_tgt_pts": plan["opt_tgt_pts"],
+                "opt_sl_pts": plan["opt_sl_pts"],
+                "opt_trail_pts": plan["opt_trail_pts"],
                 "strategy": strategy_name,
                 "indicator": strategy_name,
                 "probability": probability,
@@ -1351,6 +2770,7 @@ class PaperTradeDaemon:
                 f"Lots: {lots} ({units} units) | Blocked Margin: ₹{required_margin:,.2f} | "
                 f"Crude Free Capital: ₹{self.commodity_available_capital:,.2f} | TGT: ₹{target_px} | SL: ₹{sl_px}"
             )
+            self._subscribe_active_contract(contract_sym)
             self.save_state()
             return
 
@@ -1418,6 +2838,168 @@ class PaperTradeDaemon:
         )
         self.save_state()
 
+    def _evaluate_gold_strategy_signal(self, symbol: str, now: datetime):
+        """Evaluates 1-Hour Trend & XGBoost bullion setups for MCX Gold via Unified Strategy Evaluator."""
+        bars = self.bar_history.get(symbol) or []
+        sig = self.strategy_evaluator.evaluate_gold(bars)
+        if sig:
+            logger.info(f"🎯 [GOLD SIGNAL DETECTED] Setup: {sig.strategy_name} | Direction: {sig.direction} | Spot: {sig.spot_price:.2f} | Prob: {sig.probability_pct}")
+            self._execute_gold_paper_entry(
+                symbol=symbol,
+                direction=sig.direction,
+                strategy_name=sig.strategy_name,
+                probability=sig.probability_pct,
+                current_price=sig.spot_price,
+                now=now
+            )
+
+    def _execute_gold_paper_entry(
+        self,
+        symbol: str,
+        direction: str,
+        strategy_name: str,
+        probability: str,
+        current_price: float,
+        now: datetime
+    ):
+        """Constructs Dynamic MCX Gold Option contract with 7% compounding and segregated gold margin."""
+        if not getattr(self, "gold_trading_enabled", False):
+            logger.info(f"⛔ [GOLD TRADING DISABLED] Skipping paper entry for {symbol}.")
+            return
+
+        feed_adapter = None
+        adapters_map = getattr(self, "broker_adapters", None)
+        if isinstance(adapters_map, dict) and adapters_map:
+            from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+            feed_adapter = adapters_map.get(get_feed_broker_for_symbol("GOLD"))
+        if feed_adapter is None:
+            feed_adapter = getattr(self, "broker_adapter", None)
+
+        from trading_engine.adapters.broker_router import get_require_real_live_pricing
+        strict_real = bool(feed_adapter and getattr(feed_adapter, "is_connected", False) and get_require_real_live_pricing())
+
+        plan = self.strategy_evaluator.build_gold_entry_plan(
+            spot_price=current_price,
+            direction=direction,
+            now=now,
+            capital=self.gold_capital,
+            available_capital=self.gold_available_capital,
+            risk_pct=self.risk_pct,
+            broker_adapter=feed_adapter,
+            use_live_bus=True,
+            require_real_data=strict_real,
+        )
+
+        if not plan["allowed"]:
+            logger.warning(
+                f"❌ [GOLD PAPER TRADE ABORTED] {plan['reason']} "
+                f"Required Margin: ₹{plan['required_margin']:,.2f}, Available: ₹{self.gold_available_capital:,.2f}"
+            )
+            return
+
+        self.gold_blocked_capital = plan["required_margin"]
+        self.gold_available_capital = round(self.gold_capital - self.gold_blocked_capital, 2)
+
+        contract_sym = plan["contract_symbol"]
+        est_prem = plan["est_prem"]
+        target_px = plan["target_underlying"]
+        sl_px = plan["sl_underlying"]
+        trend_str = "BULLISH" if direction == "CALL" else "BEARISH"
+        lots = plan["lots"]
+        units = plan["units"]
+        required_margin = plan["required_margin"]
+        pricing_source = plan["pricing_source"]
+
+        trade_id = f"PTR_GOLD_{now.strftime('%Y%m%d_%H%M%S')}"
+        self.active_trade = {
+            "id": trade_id,
+            "trade_id": trade_id,
+            "entry_time": now.strftime("%H:%M:%S"),
+            "entry_datetime": now.isoformat(),
+            "date": now.strftime("%Y-%m-%d"),
+            "day": now.strftime("%A"),
+            "symbol": symbol,
+            "contract": contract_sym,
+            "canonical_symbol": plan["canonical_symbol"],
+            "expiry_date": plan["expiry_date"],
+            "pricing_source": pricing_source,
+            "strike": plan["strike"],
+            "option_type": plan["option_type"],
+            "trend": trend_str,
+            "entry_price": est_prem,
+            "entry_underlying": current_price,
+            "entry_rate": est_prem,
+            "current_price": est_prem,
+            "current_underlying": current_price,
+            "spot_at_entry": current_price,
+            "benchmark_symbol": symbol,
+            "lots": lots,
+            "units": units,
+            "quantity": units,
+            "blocked_margin": required_margin,
+            "target": plan["target_opt"],
+            "sl": plan["sl_opt"],
+            "target_underlying": target_px,
+            "sl_underlying": sl_px,
+            "tgt_u": plan["tgt_u"],
+            "sl_u": plan["sl_u"],
+            "trail_trig_u": plan["trail_trig_u"],
+            "trail_lock_u": plan["trail_lock_u"],
+            "trail_active": False,
+            "opt_tgt_pts": plan["opt_tgt_pts"],
+            "opt_sl_pts": plan["opt_sl_pts"],
+            "opt_trail_pts": plan["opt_trail_pts"],
+            "strategy": strategy_name,
+            "indicator": strategy_name,
+            "probability": probability,
+            "unrealized_pnl": 0.0,
+            "points_gained": 0.0,
+            "points": 0.0,
+            "buyer_strength": self.buyer_strength,
+            "seller_strength": self.seller_strength,
+            "segment": "MCX Bullion"
+        }
+
+        logger.info(
+            f"⚡ [GOLD PAPER TRADE OPENED] {contract_sym} ({trend_str}) @ ₹{est_prem:.2f} [{pricing_source}] (Underlying ₹{current_price:.2f}) | "
+            f"Lots: {lots} ({units} units) | Blocked Margin: ₹{required_margin:,.2f} | "
+            f"Gold Free Capital: ₹{self.gold_available_capital:,.2f} | TGT: ₹{target_px} | SL: ₹{sl_px}"
+        )
+        self._subscribe_active_contract(contract_sym)
+        self.save_state()
+
+    def _subscribe_active_contract(self, contract: str):
+        """Subscribes an active option contract to real-time tick feeds across connected brokers."""
+        if not contract:
+            return
+        try:
+            from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+            if getattr(default_breeze_adapter, "ws_connected", False):
+                default_breeze_adapter.subscribe_feeds(contract)
+        except Exception:
+            pass
+        try:
+            from trading_engine.adapters.kite_adapter import default_kite_adapter
+            if getattr(default_kite_adapter, "ws_connected", False):
+                default_kite_adapter.subscribe_feeds(contract)
+        except Exception:
+            pass
+
+    def _unsubscribe_closed_contract(self, contract: str):
+        """Unsubscribes closed option contract from tick feeds."""
+        if not contract:
+            return
+        try:
+            from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+            default_breeze_adapter.unsubscribe_feeds(contract)
+        except Exception:
+            pass
+        try:
+            from trading_engine.adapters.kite_adapter import default_kite_adapter
+            default_kite_adapter.unsubscribe_feeds(contract)
+        except Exception:
+            pass
+
     def _open_paper_trade(
         self,
         direction: str,
@@ -1427,60 +3009,55 @@ class PaperTradeDaemon:
         now: datetime
     ):
         """Constructs Dynamic ATM Option contract and opens a paper trade from Equity Account."""
-        opt_type = "CE" if direction == "CALL" else "PE"
-        contract = OptionResolver.resolve_contract(
+        # Gating: Blocked Time Slots defense in depth
+        if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
+            logger.info(f"🚫 [PAPER TRADE BLOCKED] Entry rejected by Index Blocked Window at {now.strftime('%H:%M:%S')}")
+            return
+
+        feed_adapter = None
+        adapters_map = getattr(self, "broker_adapters", None)
+        if isinstance(adapters_map, dict) and adapters_map:
+            from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+            feed_adapter = adapters_map.get(get_feed_broker_for_symbol("NIFTY"))
+        if feed_adapter is None:
+            feed_adapter = getattr(self, "broker_adapter", None)
+        from trading_engine.adapters.broker_router import get_require_real_live_pricing
+        strict_real = bool(feed_adapter and getattr(feed_adapter, "is_connected", False) and get_require_real_live_pricing())
+
+        plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
             spot_price=spot_price,
-            option_type=opt_type,
-            current_dt=now,
-            underlying="NIFTY",
-            avoid_otm=True
-        )
-
-        from trading_engine.quant_core.option_pricing import (
-            get_canonical_contract_info,
-            estimate_option_premium,
-            calculate_realistic_lots_and_margin
-        )
-
-        opt_dir = "CALL" if direction == "CE" else "PUT"
-        contract_info = get_canonical_contract_info("NIFTY", spot_price, opt_dir, now)
-
-        # Realistic Option Premium: Broker live quote or Black-Scholes model
-        est_prem, pricing_source = estimate_option_premium(
-            underlying="NIFTY",
-            underlying_price=spot_price,
-            strike=contract.strike,
-            option_type=opt_type,
-            current_dt=now,
-            broker_adapter=getattr(self, "broker_adapter", None)
-        )
-
-        risk_pt = max(15.0, round(est_prem * self.sl_pct, 2))
-
-        lots, units, required_capital, allowed, reason = calculate_realistic_lots_and_margin(
+            direction=direction,
+            now=now,
             capital=self.equity_capital,
             available_capital=self.equity_available_capital,
-            option_premium=est_prem,
-            lot_size=contract.lot_size,
             risk_pct=self.risk_pct,
-            opt_sl_pts=risk_pt,
-            brokerage_per_lot=40.0,
-            max_lots=100
+            sizing_mode=getattr(self, "sizing_mode", "compounding_7pct"),
+            broker_adapter=feed_adapter,
+            use_live_bus=True,
+            require_real_data=strict_real,
+            enable_smart_strike=True,
+            allow_basket=getattr(self, "allow_basket", False),
         )
 
-        if not allowed:
+        if not plan["allowed"]:
             logger.warning(
-                f"❌ [PAPER TRADE ABORTED] {reason} "
-                f"Required Capital: ₹{required_capital:,.2f}, Available: ₹{self.equity_available_capital:,.2f}"
+                f"❌ [PAPER TRADE ABORTED] {plan['reason']} "
+                f"Required Capital: ₹{plan['required_margin']:,.2f}, Available: ₹{self.equity_available_capital:,.2f}"
             )
             return
 
         # Deduct / block margin immediately from Equity Account
-        self.equity_blocked_capital = required_capital
+        self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        target_px = round(est_prem * (1.0 + self.tgt_pct), 2)
-        sl_px = round(est_prem * (1.0 - self.sl_pct), 2)
+        est_prem = plan["est_prem"]
+        lots = plan["lots"]
+        units = plan["units"]
+        target_px = plan["target_px"]
+        sl_px = plan["sl_px"]
+        contract_sym = plan["contract_symbol"]
+        opt_type = plan["option_type"]
+        pricing_source = plan["pricing_source"]
 
         trade_id = f"PTR_{now.strftime('%Y%m%d_%H%M%S')}"
         self.active_trade = {
@@ -1491,8 +3068,9 @@ class PaperTradeDaemon:
             "date": now.strftime("%Y-%m-%d"),
             "day": now.strftime("%A"),
             "symbol": "NIFTY",
-            "contract": contract.symbol,
-            "strike": contract.strike,
+            "contract": contract_sym,
+            "pricing_source": pricing_source,
+            "strike": plan["strike"],
             "option_type": opt_type,
             "trend": "BULLISH" if direction == "CALL" else "BEARISH",
             "entry_price": est_prem,
@@ -1503,10 +3081,13 @@ class PaperTradeDaemon:
             "lots": lots,
             "units": units,
             "quantity": units,
-            "blocked_margin": required_capital,
+            "blocked_margin": plan["required_margin"],
             "target": target_px,
             "sl": sl_px,
             "stop_loss": sl_px,
+            "peak_price": est_prem,
+            "trail_active": False,
+            "trailing_stage": 0,
             "strategy": strategy_name,
             "indicator": strategy_name,
             "probability": probability,
@@ -1515,14 +3096,133 @@ class PaperTradeDaemon:
             "points": 0.0,
             "buyer_strength": self.buyer_strength,
             "seller_strength": self.seller_strength,
-            "segment": "NIFTY"
+            "strike_tier": plan.get("tier", "ATM"),
+            "delta": plan.get("delta", 0.50),
+            "theta": plan.get("theta", 0.0),
+            "is_basket": plan.get("is_basket", False),
+            "segment": "NSE Equity"
         }
 
         logger.info(
-            f"⚡ [PAPER TRADE OPENED] {contract.symbol} ({self.active_trade['trend']}) @ ₹{est_prem:.2f} | "
-            f"Lots: {lots} ({units} units) | Blocked Margin: ₹{required_capital:,.2f} | "
+            f"⚡ [PAPER TRADE OPENED] {contract_sym} ({self.active_trade['trend']}) @ ₹{est_prem:.2f} [{pricing_source}] | "
+            f"Lots: {lots} ({units} units) | Blocked Margin: ₹{plan['required_margin']:,.2f} | "
             f"Stock Free Capital: ₹{self.equity_available_capital:,.2f} | TGT: ₹{target_px} | SL: ₹{sl_px}"
         )
+        self._subscribe_active_contract(contract_sym)
+        self.save_state()
+
+    def _open_sensex_paper_trade(
+        self,
+        direction: str,
+        strategy_name: str,
+        probability: str,
+        spot_price: float,
+        now: datetime
+    ):
+        """Constructs Dynamic BSE SENSEX ATM Option contract and opens a paper trade from Equity/Index Account."""
+        if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
+            logger.info(f"🚫 [PAPER SENSEX BLOCKED] Entry rejected by Index Blocked Window at {now.strftime('%H:%M:%S')}")
+            return
+
+        feed_adapter = None
+        adapters_map = getattr(self, "broker_adapters", None)
+        if isinstance(adapters_map, dict) and adapters_map:
+            from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+            feed_adapter = adapters_map.get(get_feed_broker_for_symbol("SENSEX"))
+        if feed_adapter is None:
+            feed_adapter = getattr(self, "broker_adapter", None)
+
+        plan = UnifiedAITraderStrategy.build_sensex_entry_plan(
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            available_margin=self.equity_available_capital,
+            broker_adapter=feed_adapter,
+        )
+
+        if not plan["allowed"]:
+            logger.warning(
+                f"❌ [PAPER SENSEX ABORTED] {plan['reason']} "
+                f"Required Capital: ₹{plan['required_margin']:,.2f}, Available: ₹{self.equity_available_capital:,.2f}"
+            )
+            return
+
+        # Deduct / block margin immediately from Equity Account
+        self.equity_blocked_capital = plan["required_margin"]
+        self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
+
+        est_prem = plan["est_prem"]
+        lots = plan["lots"]
+        units = plan["units"]
+        target_px = plan["target_opt"]
+        sl_px = plan["sl_opt"]
+        contract_sym = plan["contract_symbol"]
+        opt_type = plan["option_type"]
+        pricing_source = plan["pricing_source"]
+
+        trade_id = f"PTR_BSX_{now.strftime('%Y%m%d_%H%M%S')}"
+        trade_obj = {
+            "id": trade_id,
+            "trade_id": trade_id,
+            "entry_time": now.strftime("%H:%M:%S"),
+            "entry_datetime": now.isoformat(),
+            "date": now.strftime("%Y-%m-%d"),
+            "day": now.strftime("%A"),
+            "symbol": "SENSEX",
+            "contract": contract_sym,
+            "pricing_source": pricing_source,
+            "strike": plan["strike"],
+            "option_type": opt_type,
+            "trend": "BULLISH" if direction in ("CALL", "CE", "BUY_CE", "BULLISH") else "BEARISH",
+            "entry_price": est_prem,
+            "entry_rate": est_prem,
+            "current_price": est_prem,
+            "spot_at_entry": spot_price,
+            "entry_underlying": spot_price,
+            "current_underlying": spot_price,
+            "target_underlying": plan["target_underlying"],
+            "sl_underlying": plan["sl_underlying"],
+            "opt_tgt_pts": plan["target_opt_pts"],
+            "opt_sl_pts": plan["sl_opt_pts"],
+            "trail_trig_u": plan["trail_trig_u"],
+            "trail_lock_u": plan["trail_lock_u"],
+            "opt_trail_pts": plan["opt_trail_pts"],
+            "delta": plan["delta"],
+            "benchmark_symbol": "SENSEX",
+            "lots": lots,
+            "units": units,
+            "quantity": units,
+            "blocked_margin": plan["required_margin"],
+            "target": target_px,
+            "sl": sl_px,
+            "stop_loss": sl_px,
+            "peak_price": est_prem,
+            "trail_active": False,
+            "strategy": strategy_name,
+            "indicator": strategy_name,
+            "probability": probability,
+            "unrealized_pnl": 0.0,
+            "points_gained": 0.0,
+            "points": 0.0,
+            "buyer_strength": self.buyer_strength,
+            "seller_strength": self.seller_strength,
+            "strike_tier": "ATM",
+            "segment": "BSE Cash & F&O",
+            "exchange": "BSE",
+            "has_live_option_tick": False
+        }
+
+        self.active_trade = trade_obj
+        if not hasattr(self, "active_trades"):
+            self.active_trades = {}
+        self.active_trades["equity"] = trade_obj
+
+        logger.info(
+            f"⚡ [PAPER SENSEX OPENED] {contract_sym} ({trade_obj['trend']}) @ ₹{est_prem:.2f} [{pricing_source}] | "
+            f"Lots: {lots} ({units} units) | Blocked Margin: ₹{plan['required_margin']:,.2f} | "
+            f"Index Free Capital: ₹{self.equity_available_capital:,.2f} | TGT: ₹{target_px} | SL: ₹{sl_px}"
+        )
+        self._subscribe_active_contract(contract_sym)
         self.save_state()
 
     def _close_active_trade(
@@ -1540,12 +3240,21 @@ class PaperTradeDaemon:
             return
 
         pos = trade_to_close
-        is_comm = self._is_commodity_trade(pos)
-        seg_key = "commodity" if is_comm else "equity"
+        self._unsubscribe_closed_contract(pos.get("contract"))
+        seg_key = self._trade_segment_key(pos)
+        is_gold = (seg_key == "gold")
+        is_comm = (seg_key == "commodity") or is_gold
+
+        is_option = (
+            pos.get("option_type") in ("CE", "PE")
+            or str(pos.get("action", "")).startswith("BUY")
+            or " PE" in str(pos.get("contract", ""))
+            or " CE" in str(pos.get("contract", ""))
+        )
 
         if opt_pts is not None:
             pts = round(opt_pts, 2)
-        elif pos.get("trend") in ("BEARISH", "SHORT", "PUT") and pos.get("segment") == "MCX Commodity":
+        elif not is_option and pos.get("trend") in ("BEARISH", "SHORT", "PUT") and pos.get("segment") == "MCX Commodity":
             pts = round(pos["entry_price"] - exit_price, 2)
         else:
             pts = round(exit_price - pos["entry_price"], 2)
@@ -1583,8 +3292,10 @@ class PaperTradeDaemon:
             "exit_reason": reason,
             "points": pts,
             "gross": gross,
+            "gross_pnl": gross,
             "charges": charges,
             "net": net,
+            "net_pnl": net,
             "roi": roi,
             "lots": pos.get("lots", 1),
             "units": pos.get("units", pos.get("quantity", 50)),
@@ -1592,10 +3303,29 @@ class PaperTradeDaemon:
             "segment": pos.get("segment", "NSE Cash" if not is_comm else "MCX Commodity")
         }
 
-        self.trade_history.append(closed_rec)
+        # Deduplication guard: update existing record if present, else append
+        target_id = closed_rec.get("id") or closed_rec.get("trade_id")
+        found_idx = None
+        if target_id:
+            for idx, tr in enumerate(self.trade_history):
+                if tr.get("id") == target_id or tr.get("trade_id") == target_id:
+                    found_idx = idx
+                    break
+        if found_idx is not None:
+            self.trade_history[found_idx] = closed_rec
+            logger.info(f"Updated existing paper trade record {target_id}")
+        else:
+            self.trade_history.append(closed_rec)
 
-        # Capital Settlement: Release blocked margin and credit/debit to separate ICICI account
-        if is_comm:
+        # Capital Settlement: Release blocked margin and credit/debit to segregated segment account
+        if is_gold:
+            self.gold_blocked_capital = 0.0
+            self.gold_capital = round(self.gold_capital + net, 2)
+            self.gold_available_capital = self.gold_capital
+            self.last_gold_exit_time = exit_time
+            acc_name = "Gold Fund"
+            acc_cap = self.gold_capital
+        elif is_comm:
             self.commodity_blocked_capital = 0.0
             self.commodity_capital = round(self.commodity_capital + net, 2)
             self.commodity_available_capital = self.commodity_capital
@@ -1610,9 +3340,22 @@ class PaperTradeDaemon:
             acc_name = "Stock Fund"
             acc_cap = self.equity_capital
 
-        if hasattr(self, "active_trades") and seg_key in self.active_trades:
-            del self.active_trades[seg_key]
+        # Bulletproof active_trades cleanup: remove by key, trade_id, or object identity
+        if hasattr(self, "active_trades") and self.active_trades:
+            keys_to_del = [
+                k for k, v in list(self.active_trades.items())
+                if v is pos
+                or (target_id and (v.get("id") == target_id or v.get("trade_id") == target_id))
+                or k == seg_key
+                or (k == "sensex" and pos.get("symbol") in ("SENSEX", "BSESEN"))
+                or (k == "equity" and pos.get("symbol") in ("NIFTY", "SENSEX", "BSESEN"))
+            ]
+            for k in keys_to_del:
+                del self.active_trades[k]
+
         if hasattr(self, "active_trades") and not self.active_trades:
+            self._active_trade = None
+        elif getattr(self, "_active_trade", None) is pos or (target_id and getattr(self, "_active_trade", {}).get("id") == target_id):
             self._active_trade = None
         self.save_state()
         self._record_to_db(closed_rec)
@@ -1686,11 +3429,13 @@ class PaperTradeDaemon:
         total_charges = sum(t["charges"] for t in trades)
         net_pnl = sum(t["net"] for t in trades)
 
-        # Segregated Fund P&L Breakdown (ICICI Direct style)
-        equity_trades = [t for t in trades if not self._is_commodity_trade(t)]
-        commodity_trades = [t for t in trades if self._is_commodity_trade(t)]
+        # Segregated Fund P&L Breakdown (Index / MCX / Gold)
+        equity_trades = [t for t in trades if self._trade_segment_key(t) == "equity"]
+        commodity_trades = [t for t in trades if self._trade_segment_key(t) == "commodity"]
+        gold_trades = [t for t in trades if self._trade_segment_key(t) == "gold"]
         equity_net_pnl = sum(t["net"] for t in equity_trades)
         commodity_net_pnl = sum(t["net"] for t in commodity_trades)
+        gold_net_pnl = sum(t["net"] for t in gold_trades)
 
         gross_wins = sum(t["gross"] for t in wins)
         gross_losses = abs(sum(t["gross"] for t in losses))
@@ -1756,6 +3501,7 @@ class PaperTradeDaemon:
         today_trades = [t for t in trades if t.get("date") == today_str]
         today_net = sum(t["net"] for t in today_trades)
         idx_cnt, comm_cnt, tot_cnt = self.get_today_trade_counts(today_str)
+        idx_allowed, idx_reason, idx_dyn_status = self.check_index_dynamic_trade_allowed(datetime.now(), today_str)
         comm_allowed, comm_reason, comm_dyn_status = self.check_commodity_dynamic_trade_allowed(datetime.now(), today_str)
 
         return {
@@ -1782,6 +3528,8 @@ class PaperTradeDaemon:
             "equity_blocked_capital": round(self.equity_blocked_capital, 2),
             "equity_available_capital": round(self.equity_available_capital, 2),
             "equity_net_pnl": round(equity_net_pnl, 2),
+            "equity_today_net": round(idx_dyn_status.get("today_index_net", 0.0), 2),
+            "index_dynamic_status": idx_dyn_status,
             "commodity_capital": round(self.commodity_capital, 2),
             "commodity_initial_capital": round(self.commodity_initial_capital, 2),
             "commodity_blocked_capital": round(self.commodity_blocked_capital, 2),
@@ -1789,6 +3537,16 @@ class PaperTradeDaemon:
             "commodity_net_pnl": round(commodity_net_pnl, 2),
             "commodity_today_net": round(comm_dyn_status.get("today_comm_net", 0.0), 2),
             "commodity_dynamic_status": comm_dyn_status,
+            "gold_capital": round(self.gold_capital, 2),
+            "gold_initial_capital": round(self.gold_initial_capital, 2),
+            "gold_blocked_capital": round(self.gold_blocked_capital, 2),
+            "gold_available_capital": round(self.gold_available_capital, 2),
+            "gold_net_pnl": round(gold_net_pnl, 2),
+            "gold_trading_enabled": bool(self.gold_trading_enabled),
+            "equity_trading_enabled": bool(self.equity_trading_enabled),
+            "commodity_trading_enabled": bool(self.commodity_trading_enabled),
+            "today_trades_gold": sum(1 for t in today_trades if self._trade_segment_key(t) == "gold"),
+            "max_trades_gold": self.max_trades_gold,
             "today_net": round(today_net, 2),
             "today_trades_count": tot_cnt,
             "today_trades_index": idx_cnt,
@@ -1816,12 +3574,9 @@ class PaperTradeDaemon:
             tz = timezone(timedelta(hours=5, minutes=30))
             now = datetime.now(tz)
 
-        if now.weekday() >= 5:
-            return False
-
         t = now.time()
         s = (segment or "").lower()
-        if "mcx" in s or "commodity" in s or "crude" in s or "natural" in s:
+        if "mcx" in s or "commodity" in s or "crude" in s or "natural" in s or "gold" in s or "bullion" in s or "silver" in s:
             return dt_time(9, 0) <= t <= dt_time(23, 30)
         return dt_time(9, 15) <= t <= dt_time(15, 30)
 
@@ -1845,6 +3600,7 @@ class PaperTradeDaemon:
         return {
             "status": "active" if self.is_running else "paused",
             "active_trade": self.active_trade,
+            "active_trades": list(self.active_trades.values()) if hasattr(self, "active_trades") and self.active_trades else ([self.active_trade] if self.active_trade else []),
             "summary": self.get_summary(),
             "config": self.get_config(),
             "buyer_strength": self.buyer_strength,
@@ -1857,8 +3613,10 @@ class PaperTradeDaemon:
                 "NSE Futures": "RUNNING" if self.is_market_open("NSE Futures") else "CLOSED",
                 "BSE Cash": "RUNNING" if self.is_market_open("BSE Cash") else "CLOSED",
                 "MCX Commodity": "RUNNING" if self.is_market_open("MCX Commodity") else "CLOSED",
+                "MCX Bullion": "NO_TRADING" if not self.gold_trading_enabled else ("RUNNING" if self.is_market_open("MCX Bullion") else "CLOSED"),
                 "stock": "RUNNING" if self.is_market_open("NSE Cash") else "CLOSED",
                 "crude": "RUNNING" if self.is_market_open("MCX Commodity") else "CLOSED",
+                "gold": "NO_TRADING" if not self.gold_trading_enabled else ("RUNNING" if self.is_market_open("MCX Bullion") else "CLOSED"),
             },
             "timestamp": datetime.now().isoformat()
         }
