@@ -974,7 +974,11 @@ class UnifiedAITraderStrategy:
             if len(nifty_bars) < 15:
                 return None
             df = pd.DataFrame(nifty_bars)
-        fut_df = fut_bars if isinstance(fut_bars, pd.DataFrame) else (pd.DataFrame(fut_bars) if fut_bars else None)
+        from trading_engine.core.sync_switches import load_sync_switches
+        if load_sync_switches().get("s02_use_nifty_futures_features", False):
+            fut_df = fut_bars if isinstance(fut_bars, pd.DataFrame) else (pd.DataFrame(fut_bars) if fut_bars else None)
+        else:
+            fut_df = None
 
         cfg = self.NIFTY_CONFIG
         ml_thr = cfg["min_ml_score"] if min_ml_score is None else min_ml_score
