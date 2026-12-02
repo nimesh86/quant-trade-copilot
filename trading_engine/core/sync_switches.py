@@ -23,6 +23,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "d02_market_structure_lookback_bars": 350,
     "d03_normalize_delta_volume": False,
     "d04_evaluate_gap_bars": False,
+    "d04_entry_on_bar_close": True,
     "d05_sanitize_nifty_bars": False,
 
     # 2. Signal & Strategy Evaluation

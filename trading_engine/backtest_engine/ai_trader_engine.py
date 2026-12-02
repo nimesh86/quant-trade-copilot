@@ -1520,10 +1520,12 @@ class AITraderBacktestEngine:
             if not plan["allowed"] or plan["lots"] <= 0:
                 continue
 
+            from trading_engine.core.sync_switches import load_sync_switches
+            _en_dt = (dt_py + timedelta(minutes=1)) if load_sync_switches().get("d04_entry_on_bar_close", True) else dt_py
             active_trade = {
                 "date": d_str,
-                "day": dt_py.strftime("%A"),
-                "entry_time": dt_py.strftime("%H:%M:%S"),
+                "day": _en_dt.strftime("%A"),
+                "entry_time": _en_dt.strftime("%H:%M:%S"),
                 "direction": signal_dir,
                 "contract": plan["contract_symbol"],
                 "strike": plan["strike"],
@@ -1890,10 +1892,12 @@ class AITraderBacktestEngine:
             prob_val = int(ml_score * 100) if ml_score > 0 else 85
             is_call = signal_dir == "CALL"
 
+            from trading_engine.core.sync_switches import load_sync_switches
+            _en_dt = (dt_py + timedelta(minutes=1)) if load_sync_switches().get("d04_entry_on_bar_close", True) else dt_py
             active_trade = {
                 "date": d_str,
-                "day": dt_py.strftime("%A"),
-                "entry_time": dt_py.strftime("%H:%M:%S"),
+                "day": _en_dt.strftime("%A"),
+                "entry_time": _en_dt.strftime("%H:%M:%S"),
                 "direction": signal_dir,
                 "contract": "GOLD MKT FUT",
                 "strike": round(c_px, -2),
