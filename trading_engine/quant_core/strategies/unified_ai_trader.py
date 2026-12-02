@@ -2579,12 +2579,15 @@ class UnifiedAITraderStrategy:
         pos_overrides: Optional[Dict[str, Any]] = None,
         require_real_data: bool = False,
         use_live_bus: bool = False,
+        risk_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Calculates canonical BSE SENSEX ATM option contract, real pricing, and risk lots."""
+        from trading_engine.core.sync_switches import load_sync_switches
         cfg = SENSEX_STRATEGY_CONFIG
         ov = pos_overrides or {}
         lot_size = int(ov.get("lot_size", cfg["lot_size"]))
-        risk_pct = float(ov.get("risk_pct", cfg["risk_pct"]))
+        eff_risk_pct = float(risk_pct) if (risk_pct is not None and load_sync_switches().get("r02_sensex_pass_ui_risk_pct", True)) else float(ov.get("risk_pct", cfg["risk_pct"]))
+        risk_pct = eff_risk_pct
         max_lots = int(ov.get("max_lots", cfg["max_lots"]))
 
         is_call = direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")

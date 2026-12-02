@@ -2690,6 +2690,8 @@ class LiveTradeDaemon:
             available_margin=eff_avail_equity,
             broker_adapter=feed_adapter,
             require_real_data=True,
+            use_live_bus=True,
+            risk_pct=self.risk_pct,
         )
 
         if not plan["allowed"]:
