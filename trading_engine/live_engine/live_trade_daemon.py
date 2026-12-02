@@ -172,8 +172,10 @@ class LiveTradeDaemon:
         self.gold_pause_reset_at: Optional[str] = None
         self.blocked_time_slots = [["09:15", "10:05"]]
         self.risk_pct = 0.07  # 7% compounding risk per trade
-        self.sl_pct = 0.30    # 30% Stop Loss
-        self.tgt_pct = 0.50   # 50% Profit Target
+        from trading_engine.core.sync_switches import load_sync_switches
+        from trading_engine.core.trading_rules import DEFAULT_SL_PCT, DEFAULT_TGT_PCT
+        self.sl_pct = DEFAULT_SL_PCT
+        self.tgt_pct = float(load_sync_switches().get("p03_unified_tgt_pct", DEFAULT_TGT_PCT))
 
         # Real-time state
         self._active_trade: Optional[Dict[str, Any]] = None
