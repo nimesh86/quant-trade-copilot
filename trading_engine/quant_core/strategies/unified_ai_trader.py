@@ -1835,7 +1835,9 @@ class UnifiedAITraderStrategy:
                 exit_reason = f"Target Hit (+{opt_tgt_pts:.0f} pts Option)"
                 exit_opt_pts = opt_tgt_pts
             elif gain_max >= trail_trig_u:
-                trail_activated = True
+                from trading_engine.core.sync_switches import load_sync_switches
+                if load_sync_switches().get("e01_crude_gold_tick_trailing", True):
+                    trail_activated = True
 
         if not exit_reason and (now.hour, now.minute) >= cfg["eod_squareoff_hhmm"]:
             exit_reason = "23:25 EOD Square-Off"
@@ -2057,7 +2059,9 @@ class UnifiedAITraderStrategy:
                 exit_reason = f"Target Hit (+{opt_tgt_pts:.0f} pts Option)"
                 exit_opt_pts = opt_tgt_pts
             elif gain_max >= trail_trig_u:
-                trail_activated = True
+                from trading_engine.core.sync_switches import load_sync_switches
+                if load_sync_switches().get("e01_crude_gold_tick_trailing", True):
+                    trail_activated = True
 
         if not exit_reason and (now.hour, now.minute) >= cfg["eod_squareoff_hhmm"]:
             exit_reason = "23:25 EOD Square-Off"
@@ -2072,6 +2076,53 @@ class UnifiedAITraderStrategy:
             "curr_u_gain": round(curr_u_gain, 2),
             "est_opt_pts": round(curr_u_gain * delta, 2),
         }
+
+    @staticmethod
+    def evaluate_commodity_option_tick(
+        pos: Dict[str, Any],
+        opt_ltp: float,
+        cfg: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool]:
+        """
+        Shared SSOT tick evaluator for MCX option positions (CRUDEOIL & GOLD)
+        across Paper Trading and Live Trading, matching Backtest trailing-SL rules.
+        Gated by sync_switches['e01_crude_gold_tick_trailing'].
+        Returns (exit_reason, trail_newly_activated).
+        """
+        from trading_engine.core.sync_switches import load_sync_switches
+
+        entry_px = float(pos["entry_price"])
+        pts_opt = round(float(opt_ltp) - entry_px, 2)
+        delta = float(pos.get("delta", cfg.get("delta", 0.55)))
+        trail_trig_opt = float(pos.get("trail_trig_u", cfg["trail_trig_u"])) * delta
+        opt_trail_pts = float(pos.get("opt_trail_pts", cfg["opt_trail_pts"]))
+        opt_sl_pts = float(pos.get("opt_sl_pts", cfg["opt_sl_pts"]))
+
+        trail_newly_activated = False
+        if load_sync_switches().get("e01_crude_gold_tick_trailing", True):
+            if not pos.get("trail_active") and pts_opt >= trail_trig_opt:
+                pos["trail_active"] = True
+                pos["sl"] = round(entry_px + opt_trail_pts, 2)
+                pos["stop_loss"] = pos["sl"]
+                trail_newly_activated = True
+
+        if pos.get("trail_active"):
+            sl_level = entry_px + opt_trail_pts
+        else:
+            sl_level = entry_px - opt_sl_pts
+        tgt_level = float(pos["target"]) if pos.get("target") else (entry_px + float(pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])))
+        tgt_pts_val = round(tgt_level - entry_px, 2)
+
+        if opt_ltp >= tgt_level:
+            return f"Target Hit (+{tgt_pts_val:.0f} pts Option)", trail_newly_activated
+        if opt_ltp <= sl_level:
+            reason = (
+                f"Trailing SL Hit (+{opt_trail_pts:.0f} pts Option)"
+                if pos.get("trail_active")
+                else f"Stop Loss Hit (-{opt_sl_pts:.0f} pts Option)"
+            )
+            return reason, trail_newly_activated
+        return None, trail_newly_activated
 
     @staticmethod
     def apply_live_option_tick_recalibration(

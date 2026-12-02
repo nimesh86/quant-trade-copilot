@@ -1383,26 +1383,15 @@ class LiveTradeDaemon:
                     pos["points"] = pts_opt
                     pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
 
-                    if pos.get("trail_active"):
-                        sl_level = pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
-                    else:
-                        sl_level = pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
-                    tgt_pts_val = pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])
-                    tgt_level = pos["entry_price"] + tgt_pts_val
-
-                    if ltp >= tgt_level:
-                        self._close_active_trade(
-                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
-                            exit_price=ltp,
-                            exit_time=now,
-                            opt_pts=pts_opt,
-                            trade_to_close=pos
+                    exit_reason, trail_new = self.strategy_evaluator.evaluate_commodity_option_tick(pos, ltp, cfg)
+                    if trail_new:
+                        logger.info(
+                            f"🛡️ [LIVE GOLD TRAILING SL ACTIVATED] {contract_sym} +{pts_opt:.1f} pts | "
+                            f"SL locked at ₹{pos['sl']:.2f} (+{pos.get('opt_trail_pts', cfg['opt_trail_pts']):.0f} pts Option)"
                         )
-                        continue
-                    elif ltp <= sl_level:
-                        reason = "Trailing SL Hit" if pos.get("trail_active") else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
+                    if exit_reason:
                         self._close_active_trade(
-                            reason=reason,
+                            reason=exit_reason,
                             exit_price=ltp,
                             exit_time=now,
                             opt_pts=pts_opt,
@@ -1475,31 +1464,15 @@ class LiveTradeDaemon:
                     pos["points_gained"] = opt_pts
                     pos["points"] = opt_pts
 
-                    sl_level = (
-                        pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
-                        if pos.get("trail_active")
-                        else pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
-                    )
-                    tgt_pts_val = pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])
-                    tgt_level = pos["entry_price"] + tgt_pts_val
-
-                    if ltp >= tgt_level:
-                        self._close_active_trade(
-                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
-                            exit_price=ltp,
-                            exit_time=now,
-                            opt_pts=opt_pts,
-                            trade_to_close=pos
+                    exit_reason, trail_new = self.strategy_evaluator.evaluate_commodity_option_tick(pos, ltp, cfg)
+                    if trail_new:
+                        logger.info(
+                            f"🛡️ [LIVE MCX TRAILING SL ACTIVATED] {contract_sym} +{opt_pts:.1f} pts | "
+                            f"SL locked at ₹{pos['sl']:.2f} (+{pos.get('opt_trail_pts', cfg['opt_trail_pts']):.0f} pts Option)"
                         )
-                        continue
-                    elif ltp <= sl_level:
-                        reason = (
-                            "Trailing SL Hit (+3 pts Option)"
-                            if pos.get("trail_active")
-                            else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
-                        )
+                    if exit_reason:
                         self._close_active_trade(
-                            reason=reason,
+                            reason=exit_reason,
                             exit_price=ltp,
                             exit_time=now,
                             opt_pts=opt_pts,
