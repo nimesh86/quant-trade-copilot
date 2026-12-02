@@ -3620,6 +3620,7 @@ class PaperTradeDaemon:
             available_margin=self.equity_available_capital,
             broker_adapter=feed_adapter,
             require_real_data=True,
+            use_live_bus=True,
         )
 
         if not plan["allowed"]:

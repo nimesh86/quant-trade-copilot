@@ -2578,6 +2578,7 @@ class UnifiedAITraderStrategy:
         broker_adapter: Optional[Any] = None,
         pos_overrides: Optional[Dict[str, Any]] = None,
         require_real_data: bool = False,
+        use_live_bus: bool = False,
     ) -> Dict[str, Any]:
         """Calculates canonical BSE SENSEX ATM option contract, real pricing, and risk lots."""
         cfg = SENSEX_STRATEGY_CONFIG
@@ -2624,16 +2625,44 @@ class UnifiedAITraderStrategy:
                 pass
 
         if not expiry_dt:
-            # Fallback to calculated weekly expiry (BSE Thursday/Friday)
-            days_ahead = 4 - now.weekday()
-            if days_ahead < 0:
-                days_ahead += 7
-            elif days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
-                days_ahead = 7
-            expiry_dt = now + timedelta(days=days_ahead)
+            # Shared SSOT expiry resolution via get_canonical_contract_info (matches Backtest)
+            try:
+                from trading_engine.quant_core.option_pricing import get_canonical_contract_info
+                c_info = get_canonical_contract_info("SENSEX", spot_price, direction, now, otm_steps=int(ov.get("otm_steps", cfg.get("otm_steps", 0))))
+                expiry_dt = datetime.strptime(str(c_info["expiry_date"])[:10], "%Y-%m-%d")
+                disp_symbol = c_info["display_symbol"]
+            except Exception:
+                days_ahead = (3 - now.weekday()) % 7
+                if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
+                    days_ahead = 7
+                expiry_dt = now + timedelta(days=days_ahead)
+                yy = str(expiry_dt.year)[2:]
+                disp_symbol = f"SENSEX{yy}{expiry_dt.month:02d}{expiry_dt.day:02d}{atm_strike}{opt_type}"
+        else:
+            yy = str(expiry_dt.year)[2:]
+            disp_symbol = f"SENSEX{yy}{expiry_dt.month:02d}{expiry_dt.day:02d}{atm_strike}{opt_type}"
 
-        yy = str(expiry_dt.year)[2:]
-        disp_symbol = f"SENSEX{yy}{expiry_dt.month:02d}{expiry_dt.day:02d}{atm_strike}{opt_type}"
+        # If live quote wasn't fetched from chain, try live bus / estimate_option_premium
+        if pricing_source not in REAL_DATA_PRICING_SOURCES and use_live_bus:
+            try:
+                from trading_engine.quant_core.option_pricing import estimate_option_premium
+                bus_prem, bus_src = estimate_option_premium(
+                    underlying="SENSEX",
+                    underlying_price=spot_price,
+                    strike=atm_strike,
+                    option_type=opt_type,
+                    current_dt=now,
+                    broker_adapter=broker_adapter,
+                    exact_symbol=disp_symbol,
+                    exact_expiry=expiry_dt,
+                    use_live_bus=True,
+                    require_real_data=require_real_data,
+                )
+                if bus_prem > 0 and bus_src != "REAL_DATA_UNAVAILABLE":
+                    est_prem = bus_prem
+                    pricing_source = bus_src
+            except Exception:
+                pass
 
         # If live quote wasn't fetched from chain, try get_quote with symbol
         if pricing_source not in REAL_DATA_PRICING_SOURCES and broker_adapter and hasattr(broker_adapter, "get_quote"):
@@ -2791,6 +2820,23 @@ class UnifiedAITraderStrategy:
         if "dt" not in featured_df.columns:
             featured_df["dt"] = pd.to_datetime(featured_df["datetime"])
 
+        # Causal HTF EMA50 / EMA150 & ADX14 for trend-strength gating
+        sx_c = featured_df["close"].astype(float)
+        sx_h = featured_df["high"].astype(float)
+        sx_l = featured_df["low"].astype(float)
+        featured_df["ema50"] = sx_c.ewm(span=50, adjust=False).mean()
+        featured_df["ema150"] = sx_c.ewm(span=150, adjust=False).mean()
+        sx_tr = pd.concat([sx_h - sx_l, (sx_h - sx_c.shift(1)).abs(), (sx_l - sx_c.shift(1)).abs()], axis=1).max(axis=1)
+        sx_up = sx_h.diff()
+        sx_dn = -sx_l.diff()
+        sx_pdm = np.where((sx_up > sx_dn) & (sx_up > 0), sx_up, 0.0)
+        sx_mdm = np.where((sx_dn > sx_up) & (sx_dn > 0), sx_dn, 0.0)
+        sx_atr = sx_tr.ewm(alpha=1.0 / 14, min_periods=5, adjust=False).mean() + 1e-9
+        sx_pdi = 100.0 * pd.Series(sx_pdm, index=featured_df.index).ewm(alpha=1.0 / 14, min_periods=5, adjust=False).mean() / sx_atr
+        sx_mdi = 100.0 * pd.Series(sx_mdm, index=featured_df.index).ewm(alpha=1.0 / 14, min_periods=5, adjust=False).mean() / sx_atr
+        sx_dx = 100.0 * (sx_pdi - sx_mdi).abs() / (sx_pdi + sx_mdi + 1e-9)
+        featured_df["adx_14"] = sx_dx.ewm(alpha=1.0 / 14, min_periods=5, adjust=False).mean().fillna(20.0)
+
         # 1-hour trend alignment
         df_1h = featured_df.set_index("dt").resample("1h").agg({
             "open": "first", "high": "max", "low": "min", "close": "last"
@@ -2851,6 +2897,24 @@ class UnifiedAITraderStrategy:
         macd_hist: float = 0.0,
         prev_macd_hist: float = 0.0,
         boll_val: float = 0.5,
+        vwap: Optional[float] = None,
+        ms_trend: int = 0,
+        is_bos_call: bool = False,
+        is_choch_call: bool = False,
+        tested_ribbon: bool = False,
+        dist_to_res: float = 999.0,
+        atr: float = 0.0,
+        day_growth_pct: float = 0.0,
+        upper_wick_ratio: float = 0.0,
+        cvd_5: float = 0.0,
+        is_bos_put: bool = False,
+        is_choch_put: bool = False,
+        tested_ribbon_put: Optional[bool] = None,
+        dist_to_sup: float = 999.0,
+        lower_wick_ratio: float = 0.0,
+        ema_50: Optional[float] = None,
+        ema_150: Optional[float] = None,
+        adx_14: float = 20.0,
     ) -> Tuple[Optional[str], float, Optional[str]]:
         """
         Single canonical entry decision gate for BSE SENSEX.
@@ -2885,7 +2949,13 @@ class UnifiedAITraderStrategy:
             ml_score = max(0.735, float(p_bull))
             setup_name = "BTC-01 Bull-Trend (CALL)"
 
-        # 3. BRR-01 Bear-Trap Reversal (CALL)
+        # 3. BOS / CHoCH Bullish Structure Break (CALL)
+        elif (is_bos_call or is_choch_call) and (vwap is None or c_px > vwap) and (ema_9 >= ema_20) and (p_bull >= ml_thr):
+            signal_dir = "CALL"
+            ml_score = max(0.72, float(p_bull))
+            setup_name = "CHoCH Reversal (CALL)" if is_choch_call else "BOS Breakout (CALL)"
+
+        # 4. BRR-01 Bear-Trap Reversal (CALL)
         elif (c_px > o_px) and (rsi_val <= 42.0) and (boll_val <= 0.40) and (macd_hist >= prev_macd_hist):
             if not (is_day_bearish and not (rsi_val <= 38.0 and boll_val <= 0.25)):
                 signal_dir = "CALL"
@@ -2905,10 +2975,45 @@ class UnifiedAITraderStrategy:
                 ml_score = max(0.715, float(p_bear))
                 setup_name = "Bearish Momentum (PUT)"
 
+        # 6. BOS / CHoCH Bearish Structure Break (PUT)
+        elif (is_bos_put or is_choch_put) and (vwap is None or c_px < vwap) and (ema_9 <= ema_20) and (p_bear >= ml_thr):
+            signal_dir = "PUT"
+            ml_score = max(0.72, float(p_bear))
+            setup_name = "CHoCH Reversal (PUT)" if is_choch_put else "BOS Breakout (PUT)"
+
         if not signal_dir:
             return None, 0.0, None
 
+        is_rev = ("BRR-01" in str(setup_name) or "CHoCH" in str(setup_name))
+        if not UnifiedAITraderStrategy.passes_sr_entry_filter(signal_dir, c_px, atr, dist_to_res, dist_to_sup, is_reversal=is_rev):
+            return None, 0.0, None
+
         return signal_dir, ml_score, setup_name
+
+    @staticmethod
+    def passes_sensex_prefilter(
+        o_px: float,
+        h_px: float,
+        l_px: float,
+        c_px: float,
+        ema_9: float,
+        ema_20: float,
+        rsi_val: float,
+        p_chop: float,
+        p_bull: float,
+        p_bear: float,
+        tested_ribbon: bool,
+        tested_ribbon_put: bool,
+    ) -> bool:
+        """Shared SENSEX pre-filter used by Paper, Live, and Backtest when s03_sensex_unified_prefilters is True."""
+        cfg = SENSEX_STRATEGY_CONFIG
+        if p_chop >= cfg["max_chop_prob"]:
+            return False
+        dom_b = p_bull / max(1e-6, p_bull + p_bear)
+        dom_p = p_bear / max(1e-6, p_bull + p_bear)
+        can_call = (ema_9 >= ema_20) and (((c_px > o_px) and (45.0 <= rsi_val <= 68.0) and (tested_ribbon or l_px <= ema_20 * 1.001)) or (dom_b >= cfg["min_ml_score"]))
+        can_put = (ema_9 <= ema_20) and (((c_px < o_px) and (32.0 <= rsi_val <= 55.0) and (tested_ribbon_put or h_px >= ema_20 * 0.999)) or (dom_p >= cfg["min_ml_score"]))
+        return bool(can_call or can_put)
 
     def evaluate_sensex(
         self,
@@ -2940,6 +3045,27 @@ class UnifiedAITraderStrategy:
         m_hist = float(last_row.get("macd_hist", 0.0))
         p_m_hist = float(prev_row.get("macd_hist", 0.0))
         prev_c = float(prev_row.get("close", o_px))
+        low_3_min = float(ind_df["low"].iloc[-3:].min()) if len(ind_df) >= 3 else l_px
+        high_3_max = float(ind_df["high"].iloc[-3:].max()) if len(ind_df) >= 3 else h_px
+        tested_ribbon = bool(low_3_min <= float(last_row["ema9"]) * 1.001)
+        tested_ribbon_put = bool(high_3_max >= float(last_row["ema9"]) * 0.999)
+
+        from trading_engine.core.sync_switches import load_sync_switches
+        if load_sync_switches().get("s03_sensex_unified_prefilters", True):
+            if not self.passes_sensex_prefilter(
+                o_px=o_px, h_px=h_px, l_px=l_px, c_px=last_c,
+                ema_9=float(last_row["ema9"]), ema_20=float(last_row["ema20"]),
+                rsi_val=float(last_row.get("rsi", 50.0)),
+                p_chop=float(last_row.get("p_chop", 0.33)),
+                p_bull=float(last_row.get("p_bull", 0.33)),
+                p_bear=float(last_row.get("p_bear", 0.33)),
+                tested_ribbon=tested_ribbon,
+                tested_ribbon_put=tested_ribbon_put,
+            ):
+                return None
+            sx_struct = self.compute_nifty_market_structure(raw_df)
+        else:
+            sx_struct = {}
 
         signal_dir, ml_score, setup_name = self.evaluate_sensex_bar_decision(
             o_px=o_px,
@@ -2953,7 +3079,7 @@ class UnifiedAITraderStrategy:
             p_bull=float(last_row.get("p_bull", 0.33)),
             p_bear=float(last_row.get("p_bear", 0.33)),
             rsi_val=float(last_row.get("rsi", 50.0)),
-            vol_r=float(last_row.get("volume_ratio", 1.0)),
+            vol_r=1.0 if load_sync_switches().get("s03_sensex_unified_prefilters", True) else float(last_row.get("volume_ratio", 1.0)),
             hour=dt_val.hour,
             minute=dt_val.minute,
             min_ml_score=min_ml_score,
@@ -2962,6 +3088,24 @@ class UnifiedAITraderStrategy:
             macd_hist=m_hist,
             prev_macd_hist=p_m_hist,
             boll_val=boll_val,
+            vwap=sx_struct.get("vwap"),
+            ms_trend=int(sx_struct.get("ms_trend", 0)),
+            is_bos_call=bool(sx_struct.get("is_bos_call", False)),
+            is_choch_call=bool(sx_struct.get("is_choch_call", False)),
+            tested_ribbon=tested_ribbon,
+            dist_to_res=float(sx_struct.get("dist_to_res", 999.0)),
+            atr=float(last_row.get("atr", 0.0)),
+            day_growth_pct=float(sx_struct.get("day_growth_pct", 0.0)),
+            upper_wick_ratio=float(sx_struct.get("upper_wick_ratio", 0.0)),
+            cvd_5=float(sx_struct.get("cvd_5", 0.0)),
+            is_bos_put=bool(sx_struct.get("is_bos_put", False)),
+            is_choch_put=bool(sx_struct.get("is_choch_put", False)),
+            tested_ribbon_put=tested_ribbon_put,
+            dist_to_sup=float(sx_struct.get("dist_to_sup", 999.0)),
+            lower_wick_ratio=float(sx_struct.get("lower_wick_ratio", 0.0)),
+            ema_50=float(last_row["ema50"]) if "ema50" in last_row else None,
+            ema_150=float(last_row["ema150"]) if "ema150" in last_row else None,
+            adx_14=float(last_row.get("adx_14", 20.0)),
         )
 
         if not signal_dir:
