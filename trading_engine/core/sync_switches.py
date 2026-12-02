@@ -33,7 +33,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "s04_banknifty_unified_routing": False,
 
     # 3. Strike Selection, Pricing & Slippage
-    "p01_smart_strike_in_backtest": False,
+    "p01_smart_strike_in_backtest": True,
     "p02_require_real_data_only": False,
     "p03_unified_tgt_pct": 0.50,
     "p04_gold_options_mode": False,

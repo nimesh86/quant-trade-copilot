@@ -1000,19 +1000,50 @@ class AITraderBacktestEngine:
 
                 if sig_dir:
                     atr = float(atr_14.iloc[i])
-                    info = get_canonical_contract_info("NIFTY", last_c, sig_dir, dt_py, otm_steps=int(_NCFG.get("otm_steps", 2)))
-                    prem_res = estimate_option_premium("NIFTY", last_c, info["strike"], info["option_type"], dt_py)
-                    prem = float(prem_res[0] if isinstance(prem_res, tuple) else prem_res)
-                    prem = round(round(prem / 0.05) * 0.05, 2)
-                    tgt = round(round((prem + float(_NCFG["opt_tgt_pts"])) / 0.05) * 0.05, 2)
-                    sl = round(round(max(5.0, prem - float(_NCFG["opt_sl_pts"])) / 0.05) * 0.05, 2)
+                    if load_sync_switches().get("p01_smart_strike_in_backtest", True):
+                        _plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
+                            spot_price=last_c,
+                            direction=sig_dir,
+                            now=dt_py,
+                            capital=capital,
+                            available_capital=capital,
+                            enable_smart_strike=True,
+                            bars=win_df,
+                        )
+                        if _plan.get("allowed"):
+                            info = {
+                                "display_symbol": _plan["contract_symbol"],
+                                "strike": float(_plan["strike"]),
+                                "option_type": _plan["option_type"],
+                            }
+                            prem = float(_plan["est_prem"])
+                            tgt = float(_plan["target_px"])
+                            sl = float(_plan["sl_px"])
+                            _sl_pts = max(1.0, round(prem - sl, 2))
+                            _tgt_pts = max(1.0, round(tgt - prem, 2))
+                        else:
+                            info = get_canonical_contract_info("NIFTY", last_c, sig_dir, dt_py, otm_steps=int(_NCFG.get("otm_steps", 2)))
+                            prem_res = estimate_option_premium("NIFTY", last_c, info["strike"], info["option_type"], dt_py)
+                            prem = float(prem_res[0] if isinstance(prem_res, tuple) else prem_res)
+                            prem = round(round(prem / 0.05) * 0.05, 2)
+                            _sl_pts = float(_NCFG["opt_sl_pts"])
+                            _tgt_pts = float(_NCFG["opt_tgt_pts"])
+                            tgt = round(round((prem + _tgt_pts) / 0.05) * 0.05, 2)
+                            sl = round(round(max(5.0, prem - _sl_pts) / 0.05) * 0.05, 2)
+                    else:
+                        info = get_canonical_contract_info("NIFTY", last_c, sig_dir, dt_py, otm_steps=int(_NCFG.get("otm_steps", 2)))
+                        prem_res = estimate_option_premium("NIFTY", last_c, info["strike"], info["option_type"], dt_py)
+                        prem = float(prem_res[0] if isinstance(prem_res, tuple) else prem_res)
+                        prem = round(round(prem / 0.05) * 0.05, 2)
+                        _sl_pts = float(_NCFG["opt_sl_pts"])
+                        _tgt_pts = float(_NCFG["opt_tgt_pts"])
+                        tgt = round(round((prem + _tgt_pts) / 0.05) * 0.05, 2)
+                        sl = round(round(max(5.0, prem - _sl_pts) / 0.05) * 0.05, 2)
                     spot_tgt = round(last_c + 2.5 * atr if sig_dir == "CALL" else last_c - 2.5 * atr, 2)
                     spot_sl = round(last_c - 1.5 * atr if sig_dir == "CALL" else last_c + 1.5 * atr, 2)
 
                     entry_dt = dt_py + timedelta(minutes=1)
                     en_str = entry_dt.strftime("%Y-%m-%d %H:%M:%S")
-                    _sl_pts = float(_NCFG["opt_sl_pts"])
-                    _tgt_pts = float(_NCFG["opt_tgt_pts"])
                     _tr_trig = float(_NCFG.get("opt_trail_pts", 10.0))
                     _tr_lock = float(_NCFG.get("trail_lock_pts", 3.0))
 
