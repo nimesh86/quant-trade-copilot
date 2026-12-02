@@ -1915,6 +1915,17 @@ class LiveTradeDaemon:
         if not self.is_market_open("NSE Cash"):
             return
         if hasattr(self, "active_trades") and ("equity" in self.active_trades or "index" in self.active_trades):
+            from trading_engine.core.sync_switches import load_sync_switches
+            if load_sync_switches().get("e04_nifty_bar_eod_squareoff", True) and (now.hour > 15 or (now.hour == 15 and now.minute >= 15)):
+                _eq_pos = self.active_trades.get("equity") or self.active_trades.get("index")
+                if _eq_pos and _eq_pos.get("symbol") == "NIFTY":
+                    _cur_opt = float(_eq_pos.get("current_price") or _eq_pos["entry_price"])
+                    self._close_active_trade(
+                        reason="15:15 Auto Square-Off",
+                        exit_price=_cur_opt,
+                        exit_time=now,
+                        trade_to_close=_eq_pos,
+                    )
             return
 
         hm = now.strftime("%H:%M")
