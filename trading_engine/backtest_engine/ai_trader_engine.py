@@ -841,10 +841,15 @@ class AITraderBacktestEngine:
             active_trade: Optional[Dict[str, Any]] = None
             day_trade_cnt = 0
             consec_losses = 0
+            blocked_until_dt: Optional[datetime] = None
+            day_stopped = False
             last_day = ""
             day_start_idx = 25
             last_exit_idx = -999
             day_open = 0.0
+
+            from trading_engine.core.sync_switches import load_sync_switches
+            _use_r03 = bool(load_sync_switches().get("r03_unified_2loss_pause_3loss_stop", True))
 
             for i in range(25, len(spot_df)):
                 row = spot_df.iloc[i]
@@ -860,6 +865,8 @@ class AITraderBacktestEngine:
                     day_start_idx = i
                     day_trade_cnt = 0
                     consec_losses = 0
+                    blocked_until_dt = None
+                    day_stopped = False
                     active_trade = None
                     last_exit_idx = -999
                     day_open = float(opens.iloc[i])
@@ -919,7 +926,12 @@ class AITraderBacktestEngine:
                     continue
                 if max_trades_day > 0 and day_trade_cnt >= max_trades_day:
                     continue
-                if consec_losses >= int(_NCFG.get("default_loss_streak_pause", 2)):
+                if _use_r03:
+                    if day_stopped:
+                        continue
+                    if blocked_until_dt is not None and dt_py < blocked_until_dt:
+                        continue
+                elif consec_losses >= int(_NCFG.get("default_loss_streak_pause", 2)):
                     continue
                 if blocked_intervals and any(start_t <= hm < end_t for start_t, end_t in blocked_intervals):
                     continue
@@ -1111,10 +1123,19 @@ class AITraderBacktestEngine:
                             "atr": atr,
                             "tick_replayed": True,
                         })
-                        if _is_win:
-                            consec_losses = 0
+                        if _use_r03:
+                            consec_losses, blocked_until_dt, day_stopped = cls._advance_loss_safeguard(
+                                (_xp - _ep) * 65.0, _ex_dt, consec_losses,
+                                int(_NCFG.get("default_loss_streak_pause", 2)),
+                                int(_NCFG.get("cooldown_seconds", 900) // 60),
+                                float(_NCFG.get("default_pause_hours", 2.0)) * 60.0,
+                                loss_streak_stop=int(_NCFG.get("default_loss_streak_stop", 3)),
+                            )
                         else:
-                            consec_losses += 1
+                            if _is_win:
+                                consec_losses = 0
+                            else:
+                                consec_losses += 1
                         ex_min_idx = int((_ex_dt - entry_dt).total_seconds() // 60)
                         last_exit_idx = i + max(1, ex_min_idx)
                         day_trade_cnt += 1
