@@ -41,7 +41,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
 
     # 4. Exit & Trailing Stop-Loss
     "e01_crude_gold_tick_trailing": True,
-    "e02_sensex_3stage_trailing": False,
+    "e02_sensex_3stage_trailing": True,
     "e03_candle_replay_trail_first": False,
     "e04_nifty_bar_eod_squareoff": False,
 

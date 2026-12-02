@@ -2403,39 +2403,18 @@ class PaperTradeDaemon:
                     pos["points"] = pts_opt
                     pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
 
-                    opt_trail_pts = float(pos.get("opt_trail_pts", cfg["opt_trail_pts"]))
-                    opt_trail_trig = float(pos.get("opt_trail_trig_pts", max(opt_trail_pts + 10.0, 35.0)))
-                    if not pos.get("trail_active") and pts_opt >= opt_trail_trig:
-                        pos["trail_active"] = True
-                        pos["sl"] = round(pos["entry_price"] + opt_trail_pts, 2)
+                    exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_sensex_option_tick(pos, ltp, cfg)
+                    if trail_new:
                         logger.info(
-                            f"🛡️ [SENSEX TRAILING SL ACTIVATED] Option gain +{pts_opt:.1f} pts "
-                            f">= +{opt_trail_trig:.1f} pts. SL secured at ₹{pos['sl']:.2f} (+{opt_trail_pts:.1f} pts Option)"
+                            f"🛡️ [SENSEX TRAILING SL ACTIVATED] {contract_sym} +{pts_opt:.1f} pts | "
+                            f"SL secured at ₹{pos['sl']:.2f}"
                         )
-
-                    if pos.get("trail_active"):
-                        sl_level = pos["entry_price"] + pos.get("opt_trail_pts", cfg["opt_trail_pts"])
-                    else:
-                        sl_level = pos["entry_price"] - pos.get("opt_sl_pts", cfg["opt_sl_pts"])
-                    tgt_level = float(pos["target"]) if pos.get("target") else (pos["entry_price"] + pos.get("opt_tgt_pts", cfg["opt_tgt_pts"]))
-                    tgt_pts_val = round(tgt_level - pos["entry_price"], 2)
-
-                    if ltp >= tgt_level:
+                    if exit_reason:
                         self._close_active_trade(
-                            reason=f"Target Hit (+{tgt_pts_val:.0f} pts Option)",
-                            exit_price=ltp,
+                            reason=exit_reason,
+                            exit_price=exit_px,
                             exit_time=now,
-                            opt_pts=pts_opt,
-                            trade_to_close=pos
-                        )
-                        continue
-                    elif ltp <= sl_level:
-                        reason = f"Trailing SL Hit (+{cfg['opt_trail_pts']:.0f} pts Option)" if pos.get("trail_active") else f"Stop Loss Hit (-{pos.get('opt_sl_pts', cfg['opt_sl_pts']):.0f} pts Option)"
-                        self._close_active_trade(
-                            reason=reason,
-                            exit_price=ltp,
-                            exit_time=now,
-                            opt_pts=pts_opt,
+                            opt_pts=round(exit_px - pos["entry_price"], 2),
                             trade_to_close=pos
                         )
                         continue

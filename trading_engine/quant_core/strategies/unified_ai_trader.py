@@ -2805,6 +2805,125 @@ class UnifiedAITraderStrategy:
             "est_opt_pts": round(curr_u_gain * delta, 2),
         }
 
+    @staticmethod
+    def advance_option_trailing_sl(
+        entry_px: float,
+        opt_ltp: float,
+        sl_px: float,
+        peak_price: float,
+        trailing_stage: int,
+        trailed: bool,
+        trail_trig_pts: float = 11.0,
+        trail_lock_pts: float = 4.0,
+    ) -> Tuple[float, float, int, bool]:
+        """
+        Shared 3-stage option trailing stop ladder used by Paper, Live, and OptionTickReplayer:
+          Stage 1 (BE): gain >= be_thresh -> lock entry + be_lock
+          Stage 2 (Lock): gain >= p2_thresh -> lock entry + p2_lock
+          Stage 3 (Peak Trail): gain >= stage3_thresh -> trail peak - peak_trail_dist
+        Returns (new_sl_px, new_peak_price, new_trailing_stage, new_trailed).
+        """
+        new_peak = max(float(peak_price), float(opt_ltp))
+        gain = new_peak - float(entry_px)
+        new_stage = int(trailing_stage)
+        new_sl = float(sl_px)
+        new_trailed = bool(trailed)
+
+        if entry_px <= 40.0:
+            be_thresh = max(2.0, round(entry_px * 0.18, 2))
+            be_lock = max(0.5, round(entry_px * 0.08, 2))
+            p2_thresh = max(3.0, round(entry_px * 0.25, 2))
+            p2_lock = max(1.5, round(entry_px * 0.16, 2))
+            peak_trail_dist = max(1.5, round(entry_px * 0.12, 2))
+            stage3_thresh = p2_thresh + 3.0
+        else:
+            be_thresh = min(10.0, max(6.0, trail_trig_pts * 0.65))
+            be_lock = min(2.0, max(1.0, trail_lock_pts * 0.5))
+            p2_thresh = float(trail_trig_pts)
+            p2_lock = float(trail_lock_pts)
+            peak_trail_dist = max(4.0, round(trail_trig_pts * 0.5, 2))
+            stage3_thresh = float(trail_trig_pts) + 10.0
+
+        if new_stage < 1 and gain >= be_thresh:
+            new_stage = 1
+            new_sl = max(new_sl, round(entry_px + be_lock, 2))
+            new_trailed = True
+        if new_stage < 2 and gain >= p2_thresh:
+            new_stage = 2
+            new_sl = max(new_sl, round(entry_px + p2_lock, 2))
+            new_trailed = True
+        if gain >= stage3_thresh:
+            new_stage = max(new_stage, 3)
+            new_sl = max(new_sl, round(new_peak - peak_trail_dist, 2))
+            new_trailed = True
+
+        return round(new_sl, 2), new_peak, new_stage, new_trailed
+
+    @staticmethod
+    def evaluate_sensex_option_tick(
+        pos: Dict[str, Any],
+        opt_ltp: float,
+        cfg: Dict[str, Any],
+    ) -> Tuple[Optional[str], float, bool]:
+        """
+        Shared SSOT tick evaluator for BSE SENSEX option positions across Paper & Live.
+        Gated by sync_switches['e02_sensex_3stage_trailing']:
+          - True: 3-stage advance_option_trailing_sl matching OptionTickReplayer & NIFTY.
+          - False: legacy 1-stage trigger.
+        Returns (exit_reason, exit_price, trail_newly_activated).
+        """
+        from trading_engine.core.sync_switches import load_sync_switches
+
+        entry_px = float(pos["entry_price"])
+        pts_opt = round(float(opt_ltp) - entry_px, 2)
+        opt_trail_pts = float(pos.get("opt_trail_pts", cfg["opt_trail_pts"]))
+        opt_sl_pts = float(pos.get("opt_sl_pts", cfg["opt_sl_pts"]))
+        tgt_level = float(pos["target"]) if pos.get("target") else (entry_px + float(pos.get("opt_tgt_pts", cfg["opt_tgt_pts"])))
+        tgt_pts_val = round(tgt_level - entry_px, 2)
+        trail_newly_activated = False
+
+        if load_sync_switches().get("e02_sensex_3stage_trailing", True):
+            prev_stage = int(pos.get("trailing_stage", 0))
+            cur_sl = float(pos.get("sl") or max(5.0, entry_px - opt_sl_pts))
+            cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+            new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
+                entry_px=entry_px,
+                opt_ltp=float(opt_ltp),
+                sl_px=cur_sl,
+                peak_price=cur_peak,
+                trailing_stage=prev_stage,
+                trailed=bool(pos.get("trail_active", False)),
+                trail_trig_pts=opt_trail_pts,
+                trail_lock_pts=float(cfg.get("trail_lock_pts", 16.0)),
+            )
+            pos["peak_price"] = new_peak
+            pos["trailing_stage"] = new_stage
+            pos["trail_active"] = new_trailed
+            if new_sl > cur_sl:
+                pos["sl"] = new_sl
+                pos["stop_loss"] = new_sl
+                if new_stage > prev_stage:
+                    trail_newly_activated = True
+            sl_level = float(pos.get("sl", cur_sl))
+        else:
+            opt_trail_trig = float(pos.get("opt_trail_trig_pts", max(opt_trail_pts + 10.0, 35.0)))
+            if not pos.get("trail_active") and pts_opt >= opt_trail_trig:
+                pos["trail_active"] = True
+                pos["sl"] = round(entry_px + opt_trail_pts, 2)
+                trail_newly_activated = True
+            sl_level = (entry_px + opt_trail_pts) if pos.get("trail_active") else (entry_px - opt_sl_pts)
+
+        if opt_ltp >= tgt_level:
+            return f"Target Hit (+{tgt_pts_val:.0f} pts Option)", float(opt_ltp), trail_newly_activated
+        if opt_ltp <= sl_level:
+            reason = (
+                f"Trailing SL Hit (+{round(sl_level - entry_px, 1):.1f} pts Option)"
+                if pos.get("trail_active")
+                else f"Stop Loss Hit (-{opt_sl_pts:.0f} pts Option)"
+            )
+            return reason, float(opt_ltp), trail_newly_activated
+        return None, float(opt_ltp), trail_newly_activated
+
     def prepare_sensex_indicator_frame(
         self,
         df: pd.DataFrame,
