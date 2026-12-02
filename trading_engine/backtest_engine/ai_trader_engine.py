@@ -324,7 +324,9 @@ class AITraderBacktestEngine:
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
 
         # Parse max trades per day
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
@@ -1321,7 +1323,9 @@ class AITraderBacktestEngine:
         date_to = str(params.get("dateTo") or params.get("endDate") or "2026-11-11").strip()[:10]
         capital = float(params.get("capital") or 50000.0)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
@@ -1671,7 +1675,9 @@ class AITraderBacktestEngine:
         date_to = str(params.get("dateTo") or params.get("endDate") or "2026-11-12").strip()[:10]
         capital = float(params.get("capital") or 50000.0)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
@@ -1866,6 +1872,7 @@ class AITraderBacktestEngine:
                         })
 
                     last_exit_dt = dt_py
+                    day_trades_cnt += 1
                     active_trade = None
                 continue
 
@@ -1873,7 +1880,7 @@ class AITraderBacktestEngine:
                 continue
 
             # 2. Check Entry Filters
-            if day_stopped or day_trades_cnt >= max_trades_day:
+            if day_stopped or (max_trades_day > 0 and day_trades_cnt >= max_trades_day):
                 continue
             if day_paused_until and dt_py < day_paused_until:
                 continue
@@ -2422,7 +2429,9 @@ class AITraderBacktestEngine:
         capital = float(params.get("capital") or 20000.0)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
 
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
@@ -2969,7 +2978,9 @@ class AITraderBacktestEngine:
         capital = float(params.get("capital") or 50000.0)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
 
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
@@ -3647,7 +3658,9 @@ class AITraderBacktestEngine:
         capital = float(params.get("capital") or 20000.0)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "compounding_7pct").strip()
 
-        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", 4))
+        from trading_engine.core.sync_switches import load_sync_switches
+        _def_max_t = int(load_sync_switches().get("r04_unified_max_trades_per_day", 0))
+        raw_max_trades = params.get("maxTradesPerDay", params.get("max_trades_per_day", _def_max_t))
         try:
             max_trades_day = int(raw_max_trades) if raw_max_trades is not None and str(raw_max_trades).lower() not in ("0", "all", "none", "uncapped") else 0
         except Exception:
