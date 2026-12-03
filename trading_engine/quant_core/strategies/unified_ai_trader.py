@@ -1700,7 +1700,7 @@ class UnifiedAITraderStrategy:
         """
         from trading_engine.core.sync_switches import load_sync_switches
 
-        entry_px = float(pos["entry_price"])
+        entry_px = float(pos.get("option_premium") or pos["entry_price"])
         pts_opt = round(float(opt_ltp) - entry_px, 2)
         delta = float(pos.get("delta", cfg.get("delta", 0.55)))
         trail_trig_opt = float(pos.get("trail_trig_u", cfg["trail_trig_u"])) * delta
@@ -2364,7 +2364,7 @@ class UnifiedAITraderStrategy:
         Uses 3-stage advance_option_trailing_sl and exact pos["sl"]/pos["target"] fills.
         Returns (exit_reason, exit_price, trail_newly_activated).
         """
-        entry_px = float(pos["entry_price"])
+        entry_px = float(pos.get("option_premium") or pos["entry_price"])
         prev_stage = int(pos.get("trailing_stage", 0))
         cur_sl = float(pos["sl"])
         cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
@@ -2408,7 +2408,7 @@ class UnifiedAITraderStrategy:
         """
         from trading_engine.core.sync_switches import load_sync_switches
 
-        entry_px = float(pos["entry_price"])
+        entry_px = float(pos.get("option_premium") or pos["entry_price"])
         pts_opt = round(float(opt_ltp) - entry_px, 2)
         opt_trail_pts = float(pos.get("opt_trail_pts", cfg["opt_trail_pts"]))
         opt_sl_pts = float(pos.get("opt_sl_pts", cfg["opt_sl_pts"]))
