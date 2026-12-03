@@ -53,6 +53,127 @@ def _push_bus(contract: str, price: float) -> None:
         cdm._live_price_bus[contract.replace(" ", "").upper()] = entry
 
 
+_MONTH_CODE = {
+    "JAN": "1", "FEB": "2", "MAR": "3", "APR": "4", "MAY": "5", "JUN": "6",
+    "JUL": "7", "AUG": "8", "SEP": "9", "OCT": "O", "NOV": "N", "DEC": "D",
+}
+
+
+def _display_to_canonical(sym: str, year: int) -> Optional[str]:
+    """Convert 'NIFTY 08 DEC 25500 PE' -> 'NIFTY26D0825500PE'."""
+    parts = sym.strip().upper().split()
+    if len(parts) == 5 and parts[2] in _MONTH_CODE:
+        base, dd, mmm, strike, ot = parts
+        return f"{base}{str(year)[2:]}{_MONTH_CODE[mmm]}{dd}{strike}{ot}"
+    return None
+
+
+class _RealTickHelper:
+    """Loads real option 1-min prices & raw ticks from TimescaleDB when available."""
+
+    def __init__(self, symbol: str, date_from: str, date_to: str) -> None:
+        self.symbol = symbol.upper()
+        self.date_from = date_from
+        self.date_to = date_to
+        self.conn = None
+        self.minute_prices: Dict[str, Dict[str, float]] = {}
+        self.contract_ticks: Dict[str, List[Tuple[datetime, float]]] = {}
+        self._year = int(date_from[:4])
+        self._init()
+
+    def _init(self) -> None:
+        try:
+            from trading_engine.backtest_engine.tick_replay import OptionTickReplayer
+            rep = OptionTickReplayer()
+            if not rep._ensure_conn() or rep._conn is None:
+                return
+            self.conn = rep._conn
+            cur = self.conn.cursor()
+            cur.execute(
+                """
+                SELECT time_bucket('1 minute', timestamp) AS bucket,
+                       symbol,
+                       last(price, timestamp) AS close_px
+                FROM tick_data
+                WHERE symbol LIKE %s
+                  AND symbol ~ '(CE|PE)$'
+                  AND timestamp >= %s::timestamp
+                  AND timestamp <= (%s::timestamp + INTERVAL '1 day')
+                GROUP BY bucket, symbol
+                ORDER BY bucket ASC
+                """,
+                (f"{self.symbol}%", f"{self.date_from} 00:00:00+05:30", f"{self.date_to} 00:00:00+05:30"),
+            )
+            for bucket, c_sym, px in cur.fetchall():
+                if hasattr(bucket, "tzinfo") and bucket.tzinfo is not None:
+                    from zoneinfo import ZoneInfo
+                    bucket = bucket.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+                m_key = bucket.strftime("%Y-%m-%d %H:%M:00")
+                self.minute_prices.setdefault(m_key, {})[c_sym] = float(px)
+        except Exception:
+            self.conn = None
+            self.minute_prices = {}
+
+    @property
+    def has_data(self) -> bool:
+        return bool(self.minute_prices)
+
+    def push_minute(self, minute_key: str) -> None:
+        prices = self.minute_prices.get(minute_key)
+        if not prices:
+            return
+        for c_sym, px in prices.items():
+            _push_bus(c_sym, px)
+            can = _display_to_canonical(c_sym, self._year)
+            if can:
+                _push_bus(can, px)
+
+    def get_ticks_for_contract(self, contract: str) -> List[Tuple[datetime, float]]:
+        if contract in self.contract_ticks:
+            return self.contract_ticks[contract]
+        ticks: List[Tuple[datetime, float]] = []
+        if self.conn is None:
+            self.contract_ticks[contract] = ticks
+            return ticks
+        try:
+            import re
+            from zoneinfo import ZoneInfo
+            m = re.search(r"(\d+)(CE|PE)$", contract.replace(" ", "").upper())
+            cur = self.conn.cursor()
+            if m:
+                strike_str, ot = m.group(1), m.group(2)
+                cur.execute(
+                    """
+                    SELECT timestamp, price FROM tick_data
+                    WHERE symbol LIKE %s AND symbol LIKE %s AND symbol LIKE %s
+                      AND timestamp >= %s::timestamp
+                      AND timestamp <= (%s::timestamp + INTERVAL '1 day')
+                    ORDER BY timestamp ASC
+                    """,
+                    (f"{self.symbol}%", f"% {strike_str} %", f"%{ot}", f"{self.date_from} 00:00:00+05:30", f"{self.date_to} 00:00:00+05:30"),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT timestamp, price FROM tick_data
+                    WHERE symbol = %s
+                      AND timestamp >= %s::timestamp
+                      AND timestamp <= (%s::timestamp + INTERVAL '1 day')
+                    ORDER BY timestamp ASC
+                    """,
+                    (contract, f"{self.date_from} 00:00:00+05:30", f"{self.date_to} 00:00:00+05:30"),
+                )
+            ist = ZoneInfo("Asia/Kolkata")
+            for ts, px in cur.fetchall():
+                if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
+                    ts = ts.astimezone(ist).replace(tzinfo=None)
+                ticks.append((ts, float(px)))
+        except Exception:
+            ticks = []
+        self.contract_ticks[contract] = ticks
+        return ticks
+
+
 def run_backtest_case(symbol: str, date_from: str, date_to: str, capital: float) -> Dict[str, Any]:
     res = AITraderBacktestEngine.run({
         "symbol": symbol,
@@ -176,9 +297,11 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
 
     seg_key = "commodity" if symbol == "CRUDEOIL" else "equity"
     eval_df = df[(df["_date"] >= date_from) & (df["_date"] <= date_to)]
+    real_ticks = _RealTickHelper(symbol, date_from, date_to)
 
     for _, r in eval_df.iterrows():
         dt_py = r["_dt"].to_pydatetime()
+        bar_close_dt = dt_py + timedelta(minutes=1)
         o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
         bar = {
             "timestamp": dt_py.strftime("%Y-%m-%d %H:%M:00"),
@@ -192,20 +315,56 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
             c_sym = pos["contract"]
             strike = float(pos["strike"])
             opt_type = pos["option_type"]
-            for spot_px in (o, l, h, c):
-                if not d.active_trades.get(seg_key):
-                    break
-                prem, _ = estimate_option_premium(symbol, spot_px, strike, opt_type, dt_py)
-                _push_bus(c_sym, prem)
-                d._evaluate_active_position_tick(c_sym, prem, dt_py)
-                d._evaluate_active_position_tick(symbol, spot_px, dt_py)
+            entry_dt_str = f"{pos.get('date', dt_py.strftime('%Y-%m-%d'))} {pos.get('entry_time', '00:00:00')}"
+            try:
+                entry_dt = datetime.strptime(entry_dt_str, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                entry_dt = dt_py
 
-        for ot in ("CE", "PE"):
-            info = get_canonical_contract_info(symbol, c, "CALL" if ot == "CE" else "PUT", dt_py, otm_steps=0)
-            prem, _ = estimate_option_premium(symbol, c, info["strike"], ot, dt_py)
-            _push_bus(info["display_symbol"], prem)
+            ticks = real_ticks.get_ticks_for_contract(c_sym) if real_ticks.has_data else []
+            if ticks:
+                bar_ticks = [(ts, px) for ts, px in ticks if dt_py <= ts < bar_close_dt and ts > entry_dt]
+                for tick_ts, tick_px in bar_ticks:
+                    if not d.active_trades.get(seg_key):
+                        break
+                    _push_bus(c_sym, tick_px)
+                    d._evaluate_active_position_tick(c_sym, tick_px, tick_ts)
+                if d.active_trades.get(seg_key):
+                    d._evaluate_active_position_tick(symbol, c, dt_py + timedelta(seconds=59))
+            else:
+                if "_sim_entry_prem_ref" not in pos:
+                    spot_en = float(pos.get("spot_at_entry") or pos.get("entry_underlying") or o)
+                    ref_prem, _ = estimate_option_premium(symbol, spot_en, strike, opt_type, entry_dt)
+                    pos["_sim_entry_prem_ref"] = float(ref_prem)
+                for idx, spot_px in enumerate((o, l, h, c)):
+                    if not d.active_trades.get(seg_key):
+                        break
+                    tick_ts = dt_py + timedelta(seconds=15 * (idx + 1))
+                    if tick_ts <= entry_dt:
+                        tick_ts = entry_dt + timedelta(seconds=15 * (idx + 1))
+                    prem_raw, _ = estimate_option_premium(symbol, spot_px, strike, opt_type, tick_ts)
+                    prem = max(0.05, round(float(pos["entry_price"]) + (float(prem_raw) - pos["_sim_entry_prem_ref"]), 2))
+                    _push_bus(c_sym, prem)
+                    d._evaluate_active_position_tick(c_sym, prem, tick_ts)
+                    d._evaluate_active_position_tick(symbol, spot_px, tick_ts)
 
-        d._on_minute_candle_close(symbol, bar, dt_py + timedelta(minutes=1))
+        if real_ticks.has_data:
+            real_ticks.push_minute(dt_py.strftime("%Y-%m-%d %H:%M:00"))
+        else:
+            for ot in ("CE", "PE"):
+                info = get_canonical_contract_info(symbol, c, "CALL" if ot == "CE" else "PUT", dt_py, otm_steps=0)
+                prem, _ = estimate_option_premium(symbol, c, info["strike"], ot, dt_py)
+                _push_bus(info["display_symbol"], prem)
+                if info.get("canonical_symbol"):
+                    _push_bus(info["canonical_symbol"], prem)
+                if symbol == "SENSEX":
+                    exp_d = info.get("expiry_date")
+                    if exp_d:
+                        from datetime import date as _dt_date
+                        ed = exp_d if isinstance(exp_d, _dt_date) else datetime.strptime(str(exp_d)[:10], "%Y-%m-%d").date()
+                        _push_bus(f"SENSEX{str(ed.year)[2:]}{ed.month:02d}{ed.day:02d}{int(info['strike'])}{ot}", prem)
+
+        d._on_minute_candle_close(symbol, bar, bar_close_dt)
 
     al_mod.log_trade_evaluation_decision = orig_audit
 
