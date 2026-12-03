@@ -1501,17 +1501,44 @@ class AITraderBacktestEngine:
                 u_entry = at["entry_u"]
                 is_call = (at["direction"] == "CALL")
 
-                ex = UnifiedAITraderStrategy.evaluate_crude_position_exit(
-                    entry_u=u_entry,
-                    direction=at["direction"],
-                    trail_active=at["trail_active"],
-                    high_px=h_px,
-                    low_px=l_px,
-                    close_px=c_px,
-                    now=dt_py,
-                )
-                if ex["trail_activated"]:
-                    at["trail_active"] = True
+                from trading_engine.core.sync_switches import is_switch_enabled
+                from trading_engine.quant_core.option_pricing import estimate_option_premium
+                from trading_engine.quant_core.strategies.unified_ai_trader import CRUDE_STRATEGY_CONFIG as _CCFG
+                if is_switch_enabled("e01_crude_gold_tick_trailing", True):
+                    if "_sim_entry_prem_ref" not in at:
+                        ref_p, _ = estimate_option_premium("CRUDEOIL", u_entry, at["strike"], at["option_type"], at["ist_entry"])
+                        at["_sim_entry_prem_ref"] = float(ref_p)
+                    ex_reason = None
+                    ex_prem = float(at["entry_opt"])
+                    for spx in (o_px, l_px, h_px, c_px):
+                        p_raw, _ = estimate_option_premium("CRUDEOIL", spx, at["strike"], at["option_type"], dt_py)
+                        opt_px = max(0.05, round(float(at["entry_opt"]) + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                        er, _ = UnifiedAITraderStrategy.evaluate_commodity_option_tick(at, opt_px, _CCFG)
+                        if er:
+                            ex_reason = er
+                            ex_prem = float(at["sl"]) if ("SL" in er or "Stop Loss" in er) else float(at["target"])
+                            break
+                    if not ex_reason and (dt_py.hour, dt_py.minute) >= _CCFG["eod_squareoff_hhmm"]:
+                        p_raw, _ = estimate_option_premium("CRUDEOIL", c_px, at["strike"], at["option_type"], dt_py)
+                        ex_prem = max(0.05, round(float(at["entry_opt"]) + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                        ex_reason = "23:25 EOD Square-Off"
+                    ex = {
+                        "exit_reason": ex_reason,
+                        "exit_opt_pts": round(ex_prem - float(at["entry_opt"]), 2),
+                        "trail_activated": False,
+                    }
+                else:
+                    ex = UnifiedAITraderStrategy.evaluate_crude_position_exit(
+                        entry_u=u_entry,
+                        direction=at["direction"],
+                        trail_active=at["trail_active"],
+                        high_px=h_px,
+                        low_px=l_px,
+                        close_px=c_px,
+                        now=dt_py,
+                    )
+                    if ex["trail_activated"]:
+                        at["trail_active"] = True
 
                 if ex["exit_reason"]:
                     exit_opt_pts = ex["exit_opt_pts"]
@@ -1637,6 +1664,8 @@ class AITraderBacktestEngine:
                 "direction": signal_dir,
                 "contract": plan["contract_symbol"],
                 "strike": plan["strike"],
+                "option_type": plan["option_type"],
+                "ist_entry": _en_dt,
                 "setup": setup_name,
                 "prob": prob_val,
                 "p_chop": p_chop,
@@ -1644,6 +1673,12 @@ class AITraderBacktestEngine:
                 "macd_hist": macd_hist_val,
                 "entry_u": c_px,
                 "entry_opt": plan["est_prem"],
+                "entry_price": plan["est_prem"],
+                "target": plan["target_opt"],
+                "sl": plan["sl_opt"],
+                "opt_tgt_pts": plan["opt_tgt_pts"],
+                "opt_sl_pts": plan["opt_sl_pts"],
+                "opt_trail_pts": plan["opt_trail_pts"],
                 "lots": plan["lots"],
                 "units": plan["units"],
                 "trail_active": False
@@ -1852,7 +1887,7 @@ class AITraderBacktestEngine:
                         er, _ = evaluator.evaluate_commodity_option_tick(active_trade, opt_px, cfg)
                         if er:
                             exit_triggered = True
-                            exit_price_opt = float(active_trade["sl"]) if "SL" in er else float(active_trade["target"])
+                            exit_price_opt = float(active_trade["sl"]) if ("SL" in er or "Stop Loss" in er) else float(active_trade["target"])
                             exit_reason = er
                             break
                     if not exit_triggered and evaluator.is_gold_squareoff_time(dt_py):

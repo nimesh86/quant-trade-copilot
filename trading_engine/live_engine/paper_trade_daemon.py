@@ -3112,7 +3112,10 @@ class PaperTradeDaemon:
             self.commodity_available_capital = round(self.commodity_capital - self.commodity_blocked_capital, 2)
 
             contract_sym = plan["contract_symbol"]
-            est_prem = plan["est_prem"]
+            from trading_engine.core.trading_rules import apply_entry_slippage_to_plan
+            est_prem, _cr_tgt_opt, _cr_sl_opt = apply_entry_slippage_to_plan(
+                "CRUDEOIL", plan["est_prem"], plan["target_opt"], plan["sl_opt"], "PAPER"
+            )
             target_px = plan["target_underlying"]
             sl_px = plan["sl_underlying"]
             trend_str = "BULLISH" if direction == "CALL" else "BEARISH"
@@ -3148,8 +3151,8 @@ class PaperTradeDaemon:
                 "units": units,
                 "quantity": units,
                 "blocked_margin": required_margin,
-                "target": plan["target_opt"],
-                "sl": plan["sl_opt"],
+                "target": _cr_tgt_opt,
+                "sl": _cr_sl_opt,
                 "target_underlying": target_px,
                 "sl_underlying": sl_px,
                 "tgt_u": plan["tgt_u"],

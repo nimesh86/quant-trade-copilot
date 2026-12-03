@@ -109,7 +109,8 @@ class _RealTickHelper:
                     from zoneinfo import ZoneInfo
                     bucket = bucket.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
                 m_key = bucket.strftime("%Y-%m-%d %H:%M:00")
-                self.minute_prices.setdefault(m_key, {})[c_sym] = float(px)
+                if float(px) > 1.0:
+                    self.minute_prices.setdefault(m_key, {})[c_sym] = float(px)
         except Exception:
             self.conn = None
             self.minute_prices = {}
@@ -118,15 +119,16 @@ class _RealTickHelper:
     def has_data(self) -> bool:
         return bool(self.minute_prices)
 
-    def push_minute(self, minute_key: str) -> None:
+    def push_minute(self, minute_key: str) -> bool:
         prices = self.minute_prices.get(minute_key)
         if not prices:
-            return
+            return False
         for c_sym, px in prices.items():
             _push_bus(c_sym, px)
             can = _display_to_canonical(c_sym, self._year)
             if can:
                 _push_bus(can, px)
+        return True
 
     def get_ticks_for_contract(self, contract: str) -> List[Tuple[datetime, float]]:
         if contract in self.contract_ticks:
@@ -170,14 +172,20 @@ class _RealTickHelper:
                 ticks.append((ts, float(px)))
         except Exception:
             ticks = []
-        if not ticks:
-            try:
-                cur_d = datetime.strptime(self.date_from[:10], "%Y-%m-%d")
-                end_d = datetime.strptime(self.date_to[:10], "%Y-%m-%d")
-                while cur_d <= end_d:
-                    d_str = cur_d.strftime("%Y-%m-%d")
+        existing_dates = {ts.strftime("%Y-%m-%d") for ts, _ in ticks}
+        try:
+            cur_d = datetime.strptime(self.date_from[:10], "%Y-%m-%d")
+            end_d = datetime.strptime(self.date_to[:10], "%Y-%m-%d")
+            can_sym = _display_to_canonical(contract, self._year) or contract
+            while cur_d <= end_d:
+                d_str = cur_d.strftime("%Y-%m-%d")
+                if d_str not in existing_dates:
                     res = cdm.fetch_contract_candles(contract, target_date=d_str, db_engine=None)
-                    for c in (res.get("candles") or []):
+                    raw_c = res.get("candles") or []
+                    if not raw_c and can_sym != contract:
+                        res = cdm.fetch_contract_candles(can_sym, target_date=d_str, db_engine=None)
+                        raw_c = res.get("candles") or []
+                    for c in raw_c:
                         t_str = str(c.get("time") or "")
                         if len(t_str) == 16:
                             t_str = f"{t_str}:00"
@@ -195,9 +203,11 @@ class _RealTickHelper:
                                 (dt_c + timedelta(seconds=30), h_px),
                                 (dt_c + timedelta(seconds=45), c_px),
                             ])
-                    cur_d += timedelta(days=1)
-            except Exception:
-                pass
+                            self.minute_prices.setdefault(dt_c.strftime("%Y-%m-%d %H:%M:00"), {})[contract] = c_px
+                cur_d += timedelta(days=1)
+        except Exception:
+            pass
+        ticks.sort(key=lambda x: x[0])
         self.contract_ticks[contract] = ticks
         return ticks
 
@@ -293,6 +303,11 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
     d.bar_history = {}
     d.broker_adapters = {}
     d.broker_adapter = None
+    try:
+        with cdm._price_bus_lock:
+            cdm._live_price_bus.clear()
+    except Exception:
+        pass
     d.save_state = lambda: None
     d._record_to_db = lambda rec: None
     d.is_market_open = lambda seg="NSE Cash": True
@@ -377,9 +392,9 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
             except Exception:
                 entry_dt = dt_py
 
-            ticks = real_ticks.get_ticks_for_contract(c_sym) if real_ticks.has_data else []
-            if ticks:
-                bar_ticks = [(ts, px) for ts, px in ticks if dt_py <= ts < bar_close_dt and ts > entry_dt]
+            ticks = real_ticks.get_ticks_for_contract(c_sym) if (real_ticks.has_data or symbol in ("NIFTY", "SENSEX")) else []
+            bar_ticks = [(ts, px) for ts, px in ticks if dt_py <= ts < bar_close_dt and ts > entry_dt] if ticks else []
+            if bar_ticks:
                 for tick_ts, tick_px in bar_ticks:
                     if not d.active_trades.get(seg_key):
                         break
@@ -404,13 +419,23 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
                     d._evaluate_active_position_tick(c_sym, prem, tick_ts)
                     d._evaluate_active_position_tick(symbol, spot_px, tick_ts)
 
+        m_key = dt_py.strftime("%Y-%m-%d %H:%M:00")
         if real_ticks.has_data:
-            real_ticks.push_minute(dt_py.strftime("%Y-%m-%d %H:%M:00"))
-        else:
-            for ot in ("CE", "PE"):
-                info = get_canonical_contract_info(symbol, c, "CALL" if ot == "CE" else "PUT", dt_py, otm_steps=0)
-                prem, _ = estimate_option_premium(symbol, c, info["strike"], ot, dt_py)
-                _push_bus(info["display_symbol"], prem)
+            real_ticks.push_minute(m_key)
+        pushed_syms = real_ticks.minute_prices.get(m_key, {}) if real_ticks.has_data else {}
+        for ot in ("CE", "PE"):
+            info = get_canonical_contract_info(symbol, c, "CALL" if ot == "CE" else "PUT", dt_py, otm_steps=0)
+            disp_s = info["display_symbol"]
+            if disp_s not in pushed_syms:
+                prem = 0.0
+                if real_ticks.has_data or symbol in ("NIFTY", "SENSEX"):
+                    tks = real_ticks.get_ticks_for_contract(disp_s)
+                    m_tks = [px for ts, px in tks if dt_py <= ts < (dt_py + timedelta(minutes=1)) and px > 1.0]
+                    if m_tks:
+                        prem = float(m_tks[-1])
+                if prem <= 0:
+                    prem, _ = estimate_option_premium(symbol, c, info["strike"], ot, dt_py)
+                _push_bus(disp_s, prem)
                 if info.get("canonical_symbol"):
                     _push_bus(info["canonical_symbol"], prem)
                 if symbol == "SENSEX":
