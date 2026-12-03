@@ -1395,6 +1395,49 @@ class UnifiedAITraderStrategy:
         return signal_dir, ml_score, setup_name
 
     @staticmethod
+    def build_entry_plan(
+        symbol: str,
+        spot_price: float,
+        direction: str,
+        now: datetime,
+        capital: float,
+        available_capital: float,
+        risk_pct: Optional[float] = None,
+        sizing_mode: str = "compounding_7pct",
+        broker_adapter: Optional[Any] = None,
+        use_live_bus: bool = False,
+        require_real_data: bool = False,
+        enable_smart_strike: bool = True,
+        allow_basket: bool = False,
+        bars: Optional[Union[List[Dict[str, Any]], pd.DataFrame]] = None,
+        expected_spot_move_pts: Optional[float] = None,
+        expected_sl_spot_pts: Optional[float] = None,
+        pos_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Unified SSOT entry-plan entrypoint backed by BaseEntryPlanner inheritance."""
+        from trading_engine.quant_core.strategies.entry_planner import EntryPlanContext, get_entry_planner
+
+        ctx = EntryPlanContext(
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            capital=capital,
+            available_capital=available_capital,
+            risk_pct=risk_pct,
+            sizing_mode=sizing_mode,
+            broker_adapter=broker_adapter,
+            use_live_bus=use_live_bus,
+            require_real_data=require_real_data,
+            enable_smart_strike=enable_smart_strike,
+            allow_basket=allow_basket,
+            bars=bars,
+            expected_spot_move_pts=expected_spot_move_pts,
+            expected_sl_spot_pts=expected_sl_spot_pts,
+            pos_overrides=pos_overrides,
+        )
+        return get_entry_planner(symbol).build_entry_plan(ctx)
+
+    @staticmethod
     def build_nifty_entry_plan(
         spot_price: float,
         direction: str,
@@ -1412,225 +1455,25 @@ class UnifiedAITraderStrategy:
         expected_spot_move_pts: Optional[float] = None,
         expected_sl_spot_pts: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """
-        Constructs canonical NIFTY option contract using SmartStrikeOptimizer
-        factoring in available capital, Greeks (Delta/Gamma/Theta), DTE time decay,
-        statutory charges, budget option routing, and dynamic POC / S/R structural targets.
-        """
-        from trading_engine.quant_core.smart_strike_optimizer import SmartStrikeOptimizer
-        from trading_engine.quant_core.option_pricing import estimate_option_premium
-
-        lot_size = 65
-        is_call = direction.upper() in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")
-
-        # Resolve dynamic POC and S/R structural targets if bars are supplied
-        struct = None
-        if bars is not None:
-            try:
-                struct = UnifiedAITraderStrategy.compute_nifty_market_structure(bars, now_dt=now)
-                if expected_spot_move_pts is None:
-                    expected_spot_move_pts = struct["call_spot_move"] if is_call else struct["put_spot_move"]
-                if expected_sl_spot_pts is None:
-                    expected_sl_spot_pts = struct["call_spot_sl_move"] if is_call else struct["put_spot_sl_move"]
-            except Exception as e:
-                logger.debug(f"build_nifty_entry_plan: Market structure computation fallback: {e}")
-
-        opt_res = SmartStrikeOptimizer.optimize_strike_selection(
-            underlying="NIFTY",
+        """Constructs canonical NIFTY option contract via NiftyEntryPlanner (SSOT)."""
+        return UnifiedAITraderStrategy.build_entry_plan(
+            symbol="NIFTY",
             spot_price=spot_price,
             direction=direction,
-            current_dt=now,
+            now=now,
+            capital=capital,
             available_capital=available_capital,
-            total_capital=capital,
+            risk_pct=risk_pct,
             sizing_mode=sizing_mode,
-            expected_spot_move_pts=expected_spot_move_pts,
-            expected_sl_spot_pts=expected_sl_spot_pts,
             broker_adapter=broker_adapter,
             use_live_bus=use_live_bus,
+            require_real_data=require_real_data,
+            enable_smart_strike=enable_smart_strike,
             allow_basket=allow_basket,
+            bars=bars,
+            expected_spot_move_pts=expected_spot_move_pts,
+            expected_sl_spot_pts=expected_sl_spot_pts,
         )
-
-        if not opt_res.get("success") or not opt_res.get("selected"):
-            return {
-                "allowed": False,
-                "reason": opt_res.get("reason", f"No affordable option strike found for capital ₹{available_capital:,.2f}."),
-                "required_margin": 0.0,
-                "lots": 0,
-                "units": 0,
-                "est_prem": 0.0,
-                "strike": 0,
-                "option_type": "CE" if direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG") else "PE",
-            }
-
-        winner = opt_res["selected"]
-        is_basket = bool(opt_res.get("is_basket", False))
-
-        if is_basket:
-            return {
-                "allowed": True,
-                "reason": "OK (Split Basket)",
-                "contract_symbol": f"{winner['contract_1']} + {winner['contract_2']}",
-                "canonical_symbol": f"{winner['contract_1']} + {winner['contract_2']}",
-                "strike": winner["strike_1"],
-                "option_type": "CE" if direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG") else "PE",
-                "expiry_date": None,
-                "lot_size": lot_size,
-                "est_prem": round(winner["capital_required"] / winner["total_units"], 2),
-                "pricing_source": "SMART_BASKET_MODEL",
-                "lots": winner["total_lots"],
-                "units": winner["total_units"],
-                "required_margin": winner["capital_required"],
-                "target_px": round(round(((winner["capital_required"] + winner["expected_gross_profit"]) / winner["total_units"]) / 0.05) * 0.05, 2),
-                "sl_px": round(round(max(0.05, (winner["capital_required"] - (winner["expected_gross_profit"] * 0.5)) / winner["total_units"]) / 0.05) * 0.05, 2),
-                "tier": "SPLIT_BASKET",
-                "delta": 0.50,
-                "theta": 0.0,
-                "is_basket": True,
-                "opt_res": opt_res,
-                "market_structure": struct,
-            }
-
-        opt_type = "CE" if direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG") else "PE"
-
-        # Build ordered candidate list: start with SmartStrikeOptimizer winner,
-        # then fall back to further-OTM strikes (closest OTM first) if live quote exceeds capital
-        # or if live quote is unavailable for the top strike.
-        all_cands = opt_res.get("candidates", []) or []
-        winner_offset = int(winner.get("offset", 0))
-        further_otm = sorted(
-            [c for c in all_cands if c.get("contract_symbol") != winner.get("contract_symbol") and int(c.get("offset", 0)) > winner_offset],
-            key=lambda c: int(c.get("offset", 0)),
-        )
-        other_cands = sorted(
-            [c for c in all_cands if c.get("contract_symbol") != winner.get("contract_symbol") and int(c.get("offset", 0)) < winner_offset],
-            key=lambda c: -float(c.get("utility_score", -999.0)),
-        )
-        ordered_candidates = [winner] + further_otm + other_cands
-
-        chosen = None
-        est_prem = 0.0
-        pricing_source = "BLACK_SCHOLES_GREEKS"
-        last_reject = None
-
-        for idx, cand in enumerate(ordered_candidates):
-            # If the winner failed purely on capital (live price > available_capital),
-            # skip strikes that are MORE ITM than winner since they will be even more expensive.
-            if idx > 0 and last_reject and last_reject.get("reason_type") == "capital" and int(cand.get("offset", 0)) < winner_offset:
-                continue
-
-            c_strike = cand["strike"]
-            c_sym = cand["contract_symbol"]
-            c_prem = float(cand["premium"])
-            c_src = "BLACK_SCHOLES_GREEKS"
-
-            if broker_adapter and getattr(broker_adapter, "is_connected", False):
-                live_prem, p_source = estimate_option_premium(
-                    underlying="NIFTY",
-                    underlying_price=spot_price,
-                    strike=c_strike,
-                    option_type=opt_type,
-                    current_dt=now,
-                    broker_adapter=broker_adapter,
-                    exact_symbol=c_sym,
-                    use_live_bus=use_live_bus,
-                    require_real_data=require_real_data,
-                )
-                if live_prem > 0 and p_source != "REAL_DATA_UNAVAILABLE":
-                    c_prem = live_prem
-                    c_src = p_source
-
-            if require_real_data and c_src not in REAL_DATA_PRICING_SOURCES:
-                last_reject = {
-                    "reason_type": "real_data",
-                    "reason": f"Real live market quote unavailable from broker feed ({c_src}). Synthetic fallback prohibited in Live Trading.",
-                    "est_prem": c_prem,
-                    "strike": c_strike,
-                    "pricing_source": c_src,
-                }
-                continue
-
-            c_cost_1_lot = round(c_prem * lot_size, 2)
-            if c_cost_1_lot > available_capital:
-                if idx == 0:
-                    logger.info(
-                        f"🔄 [SMART STRIKE FALLBACK] {c_sym} live quote ₹{c_prem:.2f} "
-                        f"(₹{c_cost_1_lot:,.2f}/lot) exceeds ₹{available_capital:,.2f}. Scanning next OTM strike..."
-                    )
-                last_reject = {
-                    "reason_type": "capital",
-                    "reason": f"Real market price ₹{c_prem:.2f} requires ₹{c_cost_1_lot:,.2f} per lot, exceeding available capital ₹{available_capital:,.2f}.",
-                    "est_prem": c_prem,
-                    "strike": c_strike,
-                    "pricing_source": c_src,
-                }
-                continue
-
-            chosen = cand
-            est_prem = c_prem
-            pricing_source = c_src
-            if idx > 0:
-                logger.info(
-                    f"✅ [SMART STRIKE SELECTED] Fallback strike {c_sym} ({cand['tier']}) @ ₹{est_prem:.2f} "
-                    f"(₹{c_cost_1_lot:,.2f}/lot <= ₹{available_capital:,.2f})"
-                )
-            break
-
-        if chosen is None:
-            rej = last_reject or {}
-            return {
-                "allowed": False,
-                "reason": rej.get("reason", f"No affordable option strike found for capital ₹{available_capital:,.2f}."),
-                "required_margin": 0.0,
-                "lots": 0,
-                "units": 0,
-                "est_prem": rej.get("est_prem", 0.0),
-                "strike": rej.get("strike", winner["strike"]),
-                "option_type": opt_type,
-                "pricing_source": rej.get("pricing_source", "UNAVAILABLE"),
-            }
-
-        winner = chosen
-        strike = winner["strike"]
-        contract_sym = winner["contract_symbol"]
-        cost_1_lot = round(est_prem * lot_size, 2)
-        max_lots = int(available_capital // cost_1_lot)
-        desired_lots = max(1, int(winner.get("lots") or 1))
-        lots = max(1, min(desired_lots, max_lots))
-        units = lots * lot_size
-        required_margin = round(lots * cost_1_lot, 2)
-
-        # Enforce strict 0.05 tick size rounding on all option Target & SL prices
-        target_px = round(round((est_prem + winner["target_pts"]) / 0.05) * 0.05, 2)
-        sl_px = round(round(max(0.05, est_prem - winner["sl_pts"]) / 0.05) * 0.05, 2)
-
-        spot_tgt_val = round(spot_price + (expected_spot_move_pts or 35.0) if is_call else spot_price - (expected_spot_move_pts or 35.0), 2)
-        spot_sl_val = round(spot_price - (expected_sl_spot_pts or 18.0) if is_call else spot_price + (expected_sl_spot_pts or 18.0), 2)
-
-        return {
-            "allowed": True,
-            "reason": f"Smart Strike: {winner['tier']} ({contract_sym}) @ ₹{est_prem:.2f}",
-            "contract_symbol": contract_sym,
-            "canonical_symbol": contract_sym,
-            "strike": strike,
-            "option_type": opt_type,
-            "expiry_date": None,
-            "lot_size": lot_size,
-            "est_prem": est_prem,
-            "pricing_source": pricing_source,
-            "lots": lots,
-            "units": units,
-            "required_margin": required_margin,
-            "target_px": target_px,
-            "sl_px": sl_px,
-            "spot_tgt": spot_tgt_val,
-            "spot_sl": spot_sl_val,
-            "tier": winner["tier"],
-            "delta": winner["delta"],
-            "theta": winner["theta"],
-            "is_basket": False,
-            "opt_res": opt_res,
-            "market_structure": struct,
-        }
 
     @staticmethod
     def build_crude_entry_plan(
@@ -1645,139 +1488,20 @@ class UnifiedAITraderStrategy:
         use_live_bus: bool = False,
         require_real_data: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Constructs canonical CRUDEOIL option contract, Black-76/broker premium,
-        position sizing, and SL/Target levels from CRUDE_STRATEGY_CONFIG.
-        """
-        from trading_engine.quant_core.option_pricing import (
-            get_canonical_contract_info,
-            estimate_option_premium,
-            calculate_realistic_lots_and_margin,
-        )
-
-        cfg = CRUDE_STRATEGY_CONFIG
-        eff_risk_pct = cfg["risk_pct"] if risk_pct is None else float(risk_pct)
-        contract_info = get_canonical_contract_info("CRUDEOIL", spot_price, direction, now)
-        atm_strike = contract_info["strike"]
-        opt_type = contract_info["option_type"]
-        lot_size = int(contract_info["lot_size"])
-
-        est_prem, pricing_source = estimate_option_premium(
-            underlying="CRUDEOIL",
-            underlying_price=spot_price,
-            strike=atm_strike,
-            option_type=opt_type,
-            current_dt=now,
+        """Constructs canonical CRUDEOIL option contract via CrudeEntryPlanner (SSOT)."""
+        return UnifiedAITraderStrategy.build_entry_plan(
+            symbol="CRUDEOIL",
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            capital=capital,
+            available_capital=available_capital,
+            risk_pct=risk_pct,
+            sizing_mode=sizing_mode,
             broker_adapter=broker_adapter,
-            exact_symbol=contract_info["display_symbol"],
-            exact_expiry=contract_info["expiry_date"],
             use_live_bus=use_live_bus,
             require_real_data=require_real_data,
         )
-
-        if est_prem <= 0 or pricing_source == "REAL_DATA_UNAVAILABLE" or (require_real_data and pricing_source not in REAL_DATA_PRICING_SOURCES):
-            return {
-                "allowed": False,
-                "reason": f"Real live market option price unavailable for {contract_info['display_symbol']} ({pricing_source}); synthetic pricing prohibited in Live Trading.",
-                "required_margin": 0.0,
-                "lots": 0,
-                "units": 0,
-                "est_prem": 0.0,
-                "pricing_source": pricing_source,
-                "contract_symbol": contract_info["display_symbol"],
-                "canonical_symbol": contract_info.get("exchange_symbol", contract_info["display_symbol"]),
-                "expiry_date": contract_info.get("expiry_date"),
-                "strike": atm_strike,
-                "option_type": opt_type,
-            }
-
-        if sizing_mode == "fixed_1":
-            cost_1_lot = round(est_prem * lot_size, 2)
-            allowed = available_capital >= cost_1_lot
-            lots = 1 if allowed else 0
-            units = lot_size if allowed else 0
-            required_margin = cost_1_lot if allowed else 0.0
-            reason = "OK" if allowed else (
-                f"Insufficient available capital. 1 lot requires ₹{cost_1_lot:,.2f} margin, "
-                f"but available capital is only ₹{available_capital:,.2f}."
-            )
-        else:
-            lots, units, required_margin, allowed, reason = calculate_realistic_lots_and_margin(
-                capital=capital,
-                available_capital=available_capital,
-                option_premium=est_prem,
-                lot_size=lot_size,
-                risk_pct=eff_risk_pct,
-                opt_sl_pts=cfg["opt_sl_pts"],
-                brokerage_per_lot=cfg["brokerage_per_lot"],
-                max_lots=cfg["max_lots"],
-            )
-
-        tier = "ATM"
-        if not allowed:
-            # Fallback to SmartStrikeOptimizer to search for an affordable budget option strike
-            try:
-                from trading_engine.quant_core.smart_strike_optimizer import SmartStrikeOptimizer
-                opt_res = SmartStrikeOptimizer.optimize_strike_selection(
-                    underlying="CRUDEOIL",
-                    spot_price=spot_price,
-                    direction=direction,
-                    current_dt=now,
-                    available_capital=available_capital,
-                    total_capital=capital,
-                    sizing_mode=sizing_mode,
-                )
-                if opt_res.get("success") and opt_res.get("selected"):
-                    winner = opt_res["selected"]
-                    atm_strike = winner["strike"]
-                    contract_info["display_symbol"] = winner["contract_symbol"]
-                    contract_info["exchange_symbol"] = winner["contract_symbol"]
-                    contract_info["strike"] = winner["strike"]
-                    tier = winner.get("tier", "ATM")
-                    est_prem = winner["premium"]
-                    lots = winner["lots"]
-                    units = winner["units"]
-                    required_margin = winner["capital_required"]
-                    allowed = True
-                    reason = f"Smart Budget Strike: {tier} ({winner['contract_symbol']}) @ ₹{est_prem:.2f}"
-            except Exception:
-                pass
-
-        is_call = direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")
-        tgt_u = cfg["tgt_u"]
-        sl_u = cfg["sl_u"]
-        target_underlying = round(spot_price + tgt_u, 2) if is_call else round(spot_price - tgt_u, 2)
-        sl_underlying = round(spot_price - sl_u, 2) if is_call else round(spot_price + sl_u, 2)
-
-        return {
-            "contract_info": contract_info,
-            "contract_symbol": contract_info["display_symbol"],
-            "canonical_symbol": contract_info.get("exchange_symbol", contract_info["display_symbol"]),
-            "strike": atm_strike,
-            "option_type": opt_type,
-            "expiry_date": contract_info.get("expiry_date"),
-            "lot_size": lot_size,
-            "est_prem": est_prem,
-            "pricing_source": pricing_source,
-            "lots": lots,
-            "units": units,
-            "required_margin": required_margin,
-            "allowed": allowed,
-            "reason": reason,
-            "tier": tier,
-            "tgt_u": tgt_u,
-            "sl_u": sl_u,
-            "opt_tgt_pts": cfg["opt_tgt_pts"],
-            "opt_sl_pts": cfg["opt_sl_pts"],
-            "opt_trail_pts": cfg["opt_trail_pts"],
-            "trail_trig_u": cfg["trail_trig_u"],
-            "trail_lock_u": cfg["trail_lock_u"],
-            "delta": cfg["delta"],
-            "target_underlying": target_underlying,
-            "sl_underlying": sl_underlying,
-            "target_opt": round(est_prem + cfg["opt_tgt_pts"], 2),
-            "sl_opt": round(est_prem - cfg["opt_sl_pts"], 2),
-        }
 
     @staticmethod
     def evaluate_crude_position_exit(
@@ -1870,139 +1594,20 @@ class UnifiedAITraderStrategy:
         use_live_bus: bool = False,
         require_real_data: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Constructs canonical GOLD option contract, Black-76/broker premium,
-        position sizing, and SL/Target levels from GOLD_STRATEGY_CONFIG.
-        """
-        from trading_engine.quant_core.option_pricing import (
-            get_canonical_contract_info,
-            estimate_option_premium,
-            calculate_realistic_lots_and_margin,
-        )
-
-        cfg = GOLD_STRATEGY_CONFIG
-        eff_risk_pct = cfg["risk_pct"] if risk_pct is None else float(risk_pct)
-        target_und = "GOLDM" if (available_capital and available_capital < 150000.0) else "GOLD"
-        contract_info = get_canonical_contract_info(target_und, spot_price, direction, now)
-        atm_strike = contract_info["strike"]
-        opt_type = contract_info["option_type"]
-        lot_size = int(contract_info["lot_size"])
-
-        est_prem, pricing_source = estimate_option_premium(
-            underlying=target_und,
-            underlying_price=spot_price,
-            strike=atm_strike,
-            option_type=opt_type,
-            current_dt=now,
+        """Constructs canonical GOLD/GOLDM option contract via GoldEntryPlanner (SSOT)."""
+        return UnifiedAITraderStrategy.build_entry_plan(
+            symbol="GOLD",
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            capital=capital,
+            available_capital=available_capital,
+            risk_pct=risk_pct,
+            sizing_mode=sizing_mode,
             broker_adapter=broker_adapter,
-            exact_symbol=contract_info["display_symbol"],
-            exact_expiry=contract_info["expiry_date"],
             use_live_bus=use_live_bus,
             require_real_data=require_real_data,
         )
-
-        if est_prem <= 0 or pricing_source == "REAL_DATA_UNAVAILABLE" or (require_real_data and pricing_source not in REAL_DATA_PRICING_SOURCES):
-            return {
-                "allowed": False,
-                "reason": f"Real live market option price unavailable for {contract_info['display_symbol']} ({pricing_source}); synthetic pricing prohibited in Live Trading.",
-                "required_margin": 0.0,
-                "lots": 0,
-                "units": 0,
-                "est_prem": 0.0,
-                "pricing_source": pricing_source,
-                "contract_symbol": contract_info["display_symbol"],
-                "canonical_symbol": contract_info.get("exchange_symbol", contract_info["display_symbol"]),
-                "expiry_date": contract_info.get("expiry_date"),
-                "strike": atm_strike,
-                "option_type": opt_type,
-            }
-
-        if sizing_mode == "fixed_1":
-            cost_1_lot = round(est_prem * lot_size, 2)
-            allowed = available_capital >= cost_1_lot
-            lots = 1 if allowed else 0
-            units = lot_size if allowed else 0
-            required_margin = cost_1_lot if allowed else 0.0
-            reason = "OK" if allowed else (
-                f"Insufficient available capital. 1 lot requires ₹{cost_1_lot:,.2f} margin, "
-                f"but available capital is only ₹{available_capital:,.2f}."
-            )
-        else:
-            lots, units, required_margin, allowed, reason = calculate_realistic_lots_and_margin(
-                capital=capital,
-                available_capital=available_capital,
-                option_premium=est_prem,
-                lot_size=lot_size,
-                risk_pct=eff_risk_pct,
-                opt_sl_pts=cfg["opt_sl_pts"],
-                brokerage_per_lot=cfg["brokerage_per_lot"],
-                max_lots=cfg["max_lots"],
-            )
-
-        tier = "ATM"
-        if not allowed:
-            # Fallback to SmartStrikeOptimizer to search for an affordable budget option strike
-            try:
-                from trading_engine.quant_core.smart_strike_optimizer import SmartStrikeOptimizer
-                gold_und = "GOLDM" if "GOLDM" in str(contract_info.get("display_symbol", "")) else "GOLD"
-                opt_res = SmartStrikeOptimizer.optimize_strike_selection(
-                    underlying=gold_und,
-                    spot_price=spot_price,
-                    direction=direction,
-                    current_dt=now,
-                    available_capital=available_capital,
-                    total_capital=capital,
-                    sizing_mode=sizing_mode,
-                )
-                if opt_res.get("success") and opt_res.get("selected"):
-                    winner = opt_res["selected"]
-                    atm_strike = winner["strike"]
-                    contract_info["display_symbol"] = winner["contract_symbol"]
-                    contract_info["exchange_symbol"] = winner["contract_symbol"]
-                    contract_info["strike"] = winner["strike"]
-                    tier = winner.get("tier", "ATM")
-                    est_prem = winner["premium"]
-                    lots = winner["lots"]
-                    units = winner["units"]
-                    required_margin = winner["capital_required"]
-                    allowed = True
-                    reason = f"Smart Budget Strike: {tier} ({winner['contract_symbol']}) @ ₹{est_prem:.2f}"
-            except Exception:
-                pass
-
-        is_call = direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")
-        tgt_u = cfg["tgt_u"]
-        sl_u = cfg["sl_u"]
-        target_underlying = round(spot_price + tgt_u, 2) if is_call else round(spot_price - tgt_u, 2)
-        sl_underlying = round(spot_price - sl_u, 2) if is_call else round(spot_price + sl_u, 2)
-
-        return {
-            "contract_info": contract_info,
-            "contract_symbol": contract_info["display_symbol"],
-            "canonical_symbol": contract_info.get("exchange_symbol", contract_info["display_symbol"]),
-            "strike": atm_strike,
-            "option_type": opt_type,
-            "expiry_date": contract_info.get("expiry_date"),
-            "lot_size": lot_size,
-            "est_prem": est_prem,
-            "pricing_source": pricing_source,
-            "lots": lots,
-            "units": units,
-            "required_margin": required_margin,
-            "allowed": allowed,
-            "reason": reason,
-            "tier": tier,
-            "target_underlying": target_underlying,
-            "sl_underlying": sl_underlying,
-            "target_opt_pts": cfg["opt_tgt_pts"],
-            "sl_opt_pts": cfg["opt_sl_pts"],
-            "trail_trig_u": cfg["trail_trig_u"],
-            "trail_lock_u": cfg["trail_lock_u"],
-            "opt_trail_pts": cfg["opt_trail_pts"],
-            "delta": cfg["delta"],
-            "target_opt": round(est_prem + cfg["opt_tgt_pts"], 2),
-            "sl_opt": round(est_prem - cfg["opt_sl_pts"], 2),
-        }
 
     @staticmethod
     def evaluate_gold_position_exit(
@@ -2581,160 +2186,22 @@ class UnifiedAITraderStrategy:
         use_live_bus: bool = False,
         risk_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Calculates canonical BSE SENSEX ATM option contract, real pricing, and risk lots."""
+        """Constructs canonical BSE SENSEX ATM option contract via SensexEntryPlanner (SSOT)."""
         from trading_engine.core.sync_switches import load_sync_switches
-        cfg = SENSEX_STRATEGY_CONFIG
-        ov = pos_overrides or {}
-        lot_size = int(ov.get("lot_size", cfg["lot_size"]))
-        eff_risk_pct = float(risk_pct) if (risk_pct is not None and load_sync_switches().get("r02_sensex_pass_ui_risk_pct", True)) else float(ov.get("risk_pct", cfg["risk_pct"]))
-        risk_pct = eff_risk_pct
-        max_lots = int(ov.get("max_lots", cfg["max_lots"]))
-
-        is_call = direction in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")
-        opt_type = "CE" if is_call else "PE"
-        atm_strike = int(round(spot_price, -2))
-
-        # Dynamic expiry & real market quote resolution from broker feed
-        expiry_dt = None
-        est_prem = 0.0
-        pricing_source = "UNAVAILABLE"
-
-        if broker_adapter:
-            try:
-                breeze_client = getattr(broker_adapter, "connect", lambda: None)()
-                if breeze_client and hasattr(breeze_client, "get_option_chain_quotes"):
-                    chain = breeze_client.get_option_chain_quotes(
-                        stock_code="BSESEN",
-                        exchange_code="BFO",
-                        product_type="options",
-                        strike_price=str(atm_strike),
-                        right="Call" if is_call else "Put"
-                    )
-                    if chain and isinstance(chain.get("Success"), list) and chain["Success"]:
-                        first_opt = chain["Success"][0]
-                        ltp = float(first_opt.get("ltp") or 0.0)
-                        exp_str = first_opt.get("expiry_date")
-                        if exp_str:
-                            for fmt in ["%d-%b-%Y", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%d"]:
-                                try:
-                                    expiry_dt = datetime.strptime(exp_str, fmt)
-                                    break
-                                except Exception:
-                                    pass
-                        if ltp > 0:
-                            est_prem = ltp
-                            pricing_source = "LIVE_TICK"
-            except Exception:
-                pass
-
-        if not expiry_dt:
-            # Shared SSOT expiry resolution via get_canonical_contract_info (matches Backtest)
-            try:
-                from trading_engine.quant_core.option_pricing import get_canonical_contract_info
-                c_info = get_canonical_contract_info("SENSEX", spot_price, direction, now, otm_steps=int(ov.get("otm_steps", cfg.get("otm_steps", 0))))
-                expiry_dt = datetime.strptime(str(c_info["expiry_date"])[:10], "%Y-%m-%d")
-                disp_symbol = c_info["display_symbol"]
-            except Exception:
-                days_ahead = (3 - now.weekday()) % 7
-                if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
-                    days_ahead = 7
-                expiry_dt = now + timedelta(days=days_ahead)
-                yy = str(expiry_dt.year)[2:]
-                disp_symbol = f"SENSEX{yy}{expiry_dt.month:02d}{expiry_dt.day:02d}{atm_strike}{opt_type}"
-        else:
-            yy = str(expiry_dt.year)[2:]
-            disp_symbol = f"SENSEX{yy}{expiry_dt.month:02d}{expiry_dt.day:02d}{atm_strike}{opt_type}"
-
-        # If live quote wasn't fetched from chain, try live bus / estimate_option_premium
-        if pricing_source not in REAL_DATA_PRICING_SOURCES and use_live_bus:
-            try:
-                from trading_engine.quant_core.option_pricing import estimate_option_premium
-                bus_prem, bus_src = estimate_option_premium(
-                    underlying="SENSEX",
-                    underlying_price=spot_price,
-                    strike=atm_strike,
-                    option_type=opt_type,
-                    current_dt=now,
-                    broker_adapter=broker_adapter,
-                    exact_symbol=disp_symbol,
-                    exact_expiry=expiry_dt,
-                    use_live_bus=True,
-                    require_real_data=require_real_data,
-                )
-                if bus_prem > 0 and bus_src != "REAL_DATA_UNAVAILABLE":
-                    est_prem = bus_prem
-                    pricing_source = bus_src
-            except Exception:
-                pass
-
-        # If live quote wasn't fetched from chain, try get_quote with symbol
-        if pricing_source not in REAL_DATA_PRICING_SOURCES and broker_adapter and hasattr(broker_adapter, "get_quote"):
-            try:
-                q = broker_adapter.get_quote(disp_symbol)
-                if q:
-                    ltp = float(q.get("ltp") or q.get("last_price") or 0.0)
-                    if ltp > 0:
-                        est_prem = ltp
-                        pricing_source = "LIVE_TICK"
-            except Exception:
-                pass
-
-        if require_real_data and pricing_source not in REAL_DATA_PRICING_SOURCES:
-            return {
-                "allowed": False,
-                "reason": f"Real live market quote unavailable from broker feed for SENSEX ATM {atm_strike}{opt_type}. Synthetic fallback prohibited in Live Trading.",
-                "required_margin": 0.0,
-                "symbol": "SENSEX",
-                "strike": atm_strike,
-                "option_type": opt_type
-            }
-
-        if est_prem <= 0:
-            est_prem = 220.0
-            pricing_source = "THEORETICAL"
-
-        cost_1_lot = est_prem * lot_size
-        max_affordable = int(available_margin // cost_1_lot) if available_margin > 0 else 0
-        risk_per_lot = float(cfg["opt_sl_pts"]) * lot_size
-        desired_lots = UnifiedAITraderStrategy.calculate_lots(available_margin, risk_pct, risk_per_lot, max_lots=max_lots)
-        lots = max(1, min(max_affordable, desired_lots)) if max_affordable >= 1 else 0
-        units = lots * lot_size
-        required_margin = round(lots * cost_1_lot, 2)
-
-        allowed = (lots >= 1) and (required_margin <= available_margin)
-        reason = "OK" if allowed else f"Insufficient margin (1 lot requires ₹{cost_1_lot:,.2f}, Available: ₹{available_margin:,.2f})"
-
-        target_u = round(spot_price + cfg["tgt_u"], 2) if is_call else round(spot_price - cfg["tgt_u"], 2)
-        sl_u = round(spot_price - cfg["sl_u"], 2) if is_call else round(spot_price + cfg["sl_u"], 2)
-
-        return {
-            "symbol": "SENSEX",
-            "exchange": "BSE",
-            "direction": direction,
-            "spot_price": spot_price,
-            "contract_symbol": disp_symbol,
-            "strike": atm_strike,
-            "option_type": opt_type,
-            "expiry_date": expiry_dt.strftime("%Y-%m-%d"),
-            "lot_size": lot_size,
-            "est_prem": est_prem,
-            "pricing_source": pricing_source,
-            "lots": lots,
-            "units": units,
-            "required_margin": required_margin,
-            "allowed": allowed,
-            "reason": reason,
-            "target_underlying": target_u,
-            "sl_underlying": sl_u,
-            "target_opt_pts": cfg["opt_tgt_pts"],
-            "sl_opt_pts": cfg["opt_sl_pts"],
-            "trail_trig_u": cfg["trail_trig_u"],
-            "trail_lock_u": cfg["trail_lock_u"],
-            "opt_trail_pts": cfg["opt_trail_pts"],
-            "delta": cfg["delta"],
-            "target_opt": round(est_prem + cfg["opt_tgt_pts"], 2),
-            "sl_opt": round(est_prem - cfg["opt_sl_pts"], 2),
-        }
+        eff_risk = risk_pct if (risk_pct is not None and load_sync_switches().get("r02_sensex_pass_ui_risk_pct", True)) else None
+        return UnifiedAITraderStrategy.build_entry_plan(
+            symbol="SENSEX",
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            capital=available_margin,
+            available_capital=available_margin,
+            risk_pct=eff_risk,
+            broker_adapter=broker_adapter,
+            use_live_bus=use_live_bus,
+            require_real_data=require_real_data,
+            pos_overrides=pos_overrides,
+        )
 
     @staticmethod
     def build_banknifty_entry_plan(
@@ -2747,84 +2214,19 @@ class UnifiedAITraderStrategy:
         use_live_bus: bool = False,
         risk_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Shared BANKNIFTY ATM option contract, pricing, and risk sizing (S-04 SSOT)."""
-        from trading_engine.core.trading_rules import get_lot_size, get_max_lots
-        from trading_engine.quant_core.option_pricing import estimate_option_premium, get_canonical_contract_info
-
-        cfg = BANKNIFTY_STRATEGY_CONFIG
-        lot_size = get_lot_size("BANKNIFTY") or int(cfg["lot_size"])
-        max_lots = get_max_lots("BANKNIFTY") or int(cfg["max_lots"])
-        eff_risk_pct = float(risk_pct) if risk_pct is not None else float(cfg["risk_pct"])
-
-        c_info = get_canonical_contract_info("BANKNIFTY", spot_price, direction, now, otm_steps=0)
-        atm_strike = int(c_info["strike"])
-        opt_type = c_info["option_type"]
-        disp_symbol = c_info["display_symbol"]
-        can_symbol = c_info.get("canonical_symbol") or disp_symbol
-        exp_val = c_info.get("expiry_date")
-        exp_dt = datetime.strptime(str(exp_val)[:10], "%Y-%m-%d") if exp_val else now
-
-        est_prem, pricing_source = estimate_option_premium(
-            underlying="BANKNIFTY",
-            underlying_price=spot_price,
-            strike=atm_strike,
-            option_type=opt_type,
-            current_dt=now,
+        """Shared BANKNIFTY ATM option contract via BankNiftyEntryPlanner (S-04 SSOT)."""
+        return UnifiedAITraderStrategy.build_entry_plan(
+            symbol="BANKNIFTY",
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            capital=available_margin,
+            available_capital=available_margin,
+            risk_pct=risk_pct,
             broker_adapter=broker_adapter,
-            exact_symbol=can_symbol,
-            exact_expiry=exp_dt,
             use_live_bus=use_live_bus,
             require_real_data=require_real_data,
         )
-
-        if require_real_data and pricing_source not in REAL_DATA_PRICING_SOURCES:
-            return {
-                "allowed": False,
-                "reason": f"Real live market quote unavailable for BANKNIFTY {can_symbol}.",
-                "required_margin": 0.0,
-                "symbol": "BANKNIFTY",
-                "strike": atm_strike,
-                "option_type": opt_type,
-                "pricing_source": pricing_source,
-            }
-
-        est_prem = max(35.0, round(float(est_prem or 0.0), 2))
-        cost_1_lot = est_prem * lot_size
-        max_affordable = int(available_margin // cost_1_lot) if available_margin > 0 else 0
-        risk_per_lot = float(cfg["opt_sl_pts"]) * lot_size
-        desired_lots = UnifiedAITraderStrategy.calculate_lots(available_margin, eff_risk_pct, risk_per_lot, max_lots=max_lots)
-        lots = max(1, min(max_affordable, desired_lots)) if max_affordable >= 1 else 0
-        units = lots * lot_size
-        required_margin = round(lots * cost_1_lot, 2)
-        allowed = (lots >= 1) and (required_margin <= available_margin)
-        reason = "OK" if allowed else f"Insufficient margin (1 lot requires ₹{cost_1_lot:,.2f}, Available: ₹{available_margin:,.2f})"
-
-        is_call = opt_type == "CE"
-        return {
-            "symbol": "BANKNIFTY",
-            "exchange": "NSE",
-            "direction": direction,
-            "spot_price": spot_price,
-            "contract_symbol": can_symbol,
-            "display_symbol": disp_symbol,
-            "strike": atm_strike,
-            "option_type": opt_type,
-            "expiry_date": exp_dt.strftime("%Y-%m-%d"),
-            "lot_size": lot_size,
-            "est_prem": est_prem,
-            "pricing_source": pricing_source,
-            "lots": lots,
-            "units": units,
-            "required_margin": required_margin,
-            "allowed": allowed,
-            "reason": reason,
-            "target_opt_pts": cfg["opt_tgt_pts"],
-            "sl_opt_pts": cfg["opt_sl_pts"],
-            "target_opt": round(est_prem + cfg["opt_tgt_pts"], 2),
-            "sl_opt": round(max(1.0, est_prem - cfg["opt_sl_pts"]), 2),
-            "target_underlying": round(spot_price + cfg["tgt_u"], 2) if is_call else round(spot_price - cfg["tgt_u"], 2),
-            "sl_underlying": round(spot_price - cfg["sl_u"], 2) if is_call else round(spot_price + cfg["sl_u"], 2),
-        }
 
     @staticmethod
     def evaluate_sensex_position_exit(

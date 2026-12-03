@@ -844,6 +844,7 @@ class AITraderBacktestEngine:
             day_start_idx = 25
             last_exit_idx = -999
             day_open = 0.0
+            sim_equity = float(capital)
 
             from trading_engine.core.sync_switches import load_sync_switches
             _use_r03 = bool(load_sync_switches().get("r03_unified_2loss_pause_3loss_stop", True))
@@ -936,6 +937,7 @@ class AITraderBacktestEngine:
                         at["exit_reason"] = exit_reason
                         at["result"] = "WIN" if is_win else "LOSS"
                         at["pnl"] = round((exit_px - at["option_premium"]) * at["quantity"], 2)
+                        sim_equity = round(sim_equity + at["pnl"], 2)
                         trades_list.append(at)
 
                         if is_win:
@@ -1032,8 +1034,8 @@ class AITraderBacktestEngine:
                             spot_price=last_c,
                             direction=sig_dir,
                             now=dt_py,
-                            capital=capital,
-                            available_capital=capital,
+                            capital=sim_equity,
+                            available_capital=sim_equity,
                             enable_smart_strike=True,
                             bars=win_df,
                         )

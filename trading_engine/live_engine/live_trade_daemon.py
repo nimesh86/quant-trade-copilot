@@ -2557,6 +2557,7 @@ class LiveTradeDaemon:
         from trading_engine.quant_core.strategies.unified_ai_trader import UnifiedAITraderStrategy
         eff_avail_equity = self.available_fno if self.available_fno > 0 else self.equity_available_capital
         self.equity_available_capital = eff_avail_equity
+        nifty_bars_hist = self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50") or []
         plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
             spot_price=spot_price,
             direction=direction,
@@ -2570,6 +2571,7 @@ class LiveTradeDaemon:
             require_real_data=strict_real,
             enable_smart_strike=True,
             allow_basket=getattr(self, "allow_basket", False),
+            bars=nifty_bars_hist,
         )
 
         if not plan["allowed"]:
