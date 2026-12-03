@@ -172,28 +172,21 @@ class BacktestAdapter(BaseAdapter):
             option_pts = -(abs(gross_pts) * 0.35) - roundtrip_slippage
             gross_pnl = option_pts * pos["units"]
 
-        # Exact Zerodha Multi-Leg Iceberg Cost Model:
-        # 1. Base Brokerage: ₹20 entry + ₹20 exit per Iceberg leg
-        brokerage = (self.cfg.brokerage_per_order * 2) * n_slices
-
-        # 2. Premium Turnovers (est_premium * units)
+        # Unified Statutory & Brokerage Charges via CostCalculator SSOT (0.15% STT, L-02)
         est_prem = max(80.0, pos["entry_atr"] * 5.0)
-        buy_turnover = est_prem * pos["units"]
-        sell_turnover = max(0.05, est_prem + option_pts) * pos["units"]
-        total_turnover = buy_turnover + sell_turnover
-
-        # 3. NSE Exchange Txn Fee: 0.03553%
-        exchange_fee = 0.0003553 * total_turnover
-        # 4. GST: 18% on (Brokerage + Exchange Fee)
-        gst = 0.18 * (brokerage + exchange_fee)
-        # 5. STT: 0.05% on sell turnover
-        stt_sell = 0.0005 * sell_turnover
-        # 6. Stamp duty: 0.003% on buy turnover
-        stamp_duty = 0.00003 * buy_turnover
-        # 7. SEBI turnover fee: ₹10 per crore
-        sebi_fee = (total_turnover / 10000000.0) * 10.0
-
-        total_friction = brokerage + exchange_fee + gst + stt_sell + stamp_duty + sebi_fee
+        exit_prem = max(0.05, est_prem + option_pts)
+        from trading_engine.quant_core.costs import CostCalculator
+        c_res = CostCalculator.calculate_charges(
+            entry_price=est_prem,
+            exit_price=exit_prem,
+            units=pos["units"],
+            n_slices=n_slices,
+            broker_per_slice=float(getattr(self.cfg, "brokerage_per_order", 20.0)),
+            is_option=True,
+            exchange="NSE",
+        )
+        brokerage = float(c_res.brokerage)
+        total_friction = float(c_res.total)
         net_pnl = gross_pnl - total_friction
 
         # Update capital
