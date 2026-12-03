@@ -2939,7 +2939,7 @@ class PaperTradeDaemon:
             self._evaluate_sensex_strategy_signal(symbol, now)
             return
 
-        # BANKNIFTY Evaluation
+        # BANKNIFTY Evaluation (S-04 SSOT)
         if symbol in ("BANKNIFTY", "BANK NIFTY", "CNXBAN", "NIFTY BANK"):
             if not getattr(self, "equity_trading_enabled", True):
                 return
@@ -2949,10 +2949,21 @@ class PaperTradeDaemon:
                 return
             if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
                 return
-            if now.hour > 15 or (now.hour == 15 and now.minute >= 10):
+            from trading_engine.core.sync_switches import is_switch_enabled
+            _bn_unified = is_switch_enabled("s04_banknifty_unified_routing", True)
+            if _bn_unified:
+                if (now.hour < 10 or (now.hour == 10 and now.minute < 5)) or (now.hour > 14 or (now.hour == 14 and now.minute > 15)):
+                    return
+                if self.last_equity_exit_time:
+                    _bn_cd = self.strategy_evaluator.BANKNIFTY_CONFIG.get("cooldown_seconds", 600) / 60.0
+                    if (now - self.last_equity_exit_time).total_seconds() / 60.0 < _bn_cd:
+                        return
+            elif now.hour > 15 or (now.hour == 15 and now.minute >= 10):
                 return
             today_str = now.strftime("%Y-%m-%d")
-            allowed, reason, idx_status = self.check_index_dynamic_trade_allowed(now, today_str)
+            allowed, reason, idx_status = self.check_index_dynamic_trade_allowed(
+                now, today_str, symbol="BANKNIFTY" if _bn_unified else "NIFTY"
+            )
             if not allowed:
                 logger.debug(f"PaperDaemon: BANKNIFTY trade gated: {reason}")
                 return
@@ -3049,13 +3060,23 @@ class PaperTradeDaemon:
         sig = self.strategy_evaluator.evaluate_banknifty(bars)
         if sig:
             logger.info(f"🎯 [PAPER BANKNIFTY SIGNAL DETECTED] Setup: {sig.strategy_name} | Direction: {sig.direction} | Spot: {sig.spot_price:.2f} | Prob: {sig.probability_pct}")
-            self._open_paper_trade(
-                direction=sig.direction,
-                strategy_name=sig.strategy_name,
-                probability=sig.probability_pct,
-                spot_price=sig.spot_price,
-                now=now
-            )
+            from trading_engine.core.sync_switches import is_switch_enabled
+            if is_switch_enabled("s04_banknifty_unified_routing", True):
+                self._open_banknifty_paper_trade(
+                    direction=sig.direction,
+                    strategy_name=sig.strategy_name,
+                    probability=sig.probability_pct,
+                    spot_price=sig.spot_price,
+                    now=now
+                )
+            else:
+                self._open_paper_trade(
+                    direction=sig.direction,
+                    strategy_name=sig.strategy_name,
+                    probability=sig.probability_pct,
+                    spot_price=sig.spot_price,
+                    now=now
+                )
 
     def _evaluate_commodity_strategy_signal(self, symbol: str, now: datetime):
         """Evaluates 1-Hour Trend & 30-Bar Sweep setups for MCX Commodities via Unified Strategy Evaluator."""
@@ -3766,6 +3787,110 @@ class PaperTradeDaemon:
             f"⚡ [PAPER SENSEX OPENED] {contract_sym} ({trade_obj['trend']}) @ ₹{est_prem:.2f} [{pricing_source}] | "
             f"Lots: {lots} ({units} units) | Blocked Margin: ₹{plan['required_margin']:,.2f} | "
             f"Index Free Capital: ₹{self.equity_available_capital:,.2f} | TGT: ₹{target_px} | SL: ₹{sl_px}"
+        )
+        self._subscribe_active_contract(contract_sym)
+        self.save_state()
+
+    def _open_banknifty_paper_trade(
+        self,
+        direction: str,
+        strategy_name: str,
+        probability: str,
+        spot_price: float,
+        now: datetime
+    ):
+        """Constructs Dynamic NSE BANKNIFTY ATM Option contract and opens a paper trade (S-04)."""
+        if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
+            logger.info(f"🚫 [PAPER BANKNIFTY BLOCKED] Entry rejected by Index Blocked Window at {now.strftime('%H:%M:%S')}")
+            return
+
+        feed_adapter = None
+        adapters_map = getattr(self, "broker_adapters", None)
+        if isinstance(adapters_map, dict) and adapters_map:
+            from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+            feed_adapter = adapters_map.get(get_feed_broker_for_symbol("BANKNIFTY"))
+        if feed_adapter is None:
+            feed_adapter = getattr(self, "broker_adapter", None)
+
+        plan = UnifiedAITraderStrategy.build_banknifty_entry_plan(
+            spot_price=spot_price,
+            direction=direction,
+            now=now,
+            available_margin=self.equity_available_capital,
+            broker_adapter=feed_adapter,
+            require_real_data=True,
+            use_live_bus=True,
+            risk_pct=self.risk_pct,
+        )
+
+        if not plan["allowed"]:
+            logger.warning(f"❌ [PAPER BANKNIFTY ABORTED] {plan['reason']}")
+            return
+
+        if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+            logger.warning(f"❌ [PAPER BANKNIFTY ABORTED] Real market quote unavailable ({plan.get('pricing_source')}).")
+            return
+
+        self.equity_blocked_capital = plan["required_margin"]
+        self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
+
+        est_prem = plan["est_prem"]
+        lots = plan["lots"]
+        units = plan["units"]
+        contract_sym = plan["contract_symbol"]
+        trade_id = f"PTR_BNF_{now.strftime('%Y%m%d_%H%M%S')}"
+        trade_obj = {
+            "id": trade_id,
+            "trade_id": trade_id,
+            "entry_time": now.strftime("%H:%M:%S"),
+            "entry_datetime": now.isoformat(),
+            "date": now.strftime("%Y-%m-%d"),
+            "day": now.strftime("%A"),
+            "symbol": "BANKNIFTY",
+            "contract": contract_sym,
+            "pricing_source": plan["pricing_source"],
+            "strike": plan["strike"],
+            "option_type": plan["option_type"],
+            "trend": "BULLISH" if direction in ("CALL", "CE", "BUY_CE", "BULLISH") else "BEARISH",
+            "entry_price": est_prem,
+            "entry_rate": est_prem,
+            "current_price": est_prem,
+            "spot_at_entry": spot_price,
+            "entry_underlying": spot_price,
+            "current_underlying": spot_price,
+            "target_underlying": plan["target_underlying"],
+            "sl_underlying": plan["sl_underlying"],
+            "opt_tgt_pts": plan["target_opt_pts"],
+            "opt_sl_pts": plan["sl_opt_pts"],
+            "benchmark_symbol": "BANKNIFTY",
+            "lots": lots,
+            "units": units,
+            "quantity": units,
+            "lot_size": plan["lot_size"],
+            "blocked_margin": plan["required_margin"],
+            "target": plan["target_opt"],
+            "sl": plan["sl_opt"],
+            "stop_loss": plan["sl_opt"],
+            "peak_price": est_prem,
+            "trail_active": False,
+            "strategy": strategy_name,
+            "indicator": strategy_name,
+            "probability": probability,
+            "unrealized_pnl": 0.0,
+            "points_gained": 0.0,
+            "points": 0.0,
+            "strike_tier": "ATM",
+            "segment": "NSE Cash & F&O",
+            "exchange": "NSE",
+            "has_live_option_tick": False,
+        }
+        self.active_trade = trade_obj
+        if not hasattr(self, "active_trades"):
+            self.active_trades = {}
+        self.active_trades["equity"] = trade_obj
+        logger.info(
+            f"⚡ [PAPER BANKNIFTY OPENED] {contract_sym} ({trade_obj['trend']}) @ ₹{est_prem:.2f} [{plan['pricing_source']}] | "
+            f"Lots: {lots} ({units} units) | TGT: ₹{plan['target_opt']} | SL: ₹{plan['sl_opt']}"
         )
         self._subscribe_active_contract(contract_sym)
         self.save_state()

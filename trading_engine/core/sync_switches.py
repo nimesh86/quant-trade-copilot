@@ -30,7 +30,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "s01_default_recompute_signals": True,
     "s02_use_nifty_futures_features": False,
     "s03_sensex_unified_prefilters": True,
-    "s04_banknifty_unified_routing": False,
+    "s04_banknifty_unified_routing": True,
 
     # 3. Strike Selection, Pricing & Slippage
     "p01_smart_strike_in_backtest": True,

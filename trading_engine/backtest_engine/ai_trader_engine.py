@@ -2890,7 +2890,9 @@ class AITraderBacktestEngine:
                     continue
                 if max_trades_day > 0 and day_trade_cnt >= max_trades_day:
                     continue
-                if consec_losses >= 2:
+                from trading_engine.core.sync_switches import is_switch_enabled
+                _bn_stop = 3 if is_switch_enabled("s04_banknifty_unified_routing", True) else 2
+                if consec_losses >= _bn_stop:
                     continue
                 if blocked_intervals and any(start_t <= hm < end_t for start_t, end_t in blocked_intervals):
                     continue
@@ -2931,9 +2933,23 @@ class AITraderBacktestEngine:
 
                 if sig_dir:
                     atr = float(atr_14.iloc[i])
-                    info = get_canonical_contract_info("BANKNIFTY", last_c, sig_dir, dt_py)
-                    prem, _ = estimate_option_premium("BANKNIFTY", last_c, info["strike"], info["option_type"], dt_py)
-                    prem = max(35.0, round(prem, 2))
+                    from trading_engine.core.sync_switches import is_switch_enabled
+                    if is_switch_enabled("s04_banknifty_unified_routing", True):
+                        _plan = UnifiedAITraderStrategy.build_banknifty_entry_plan(
+                            spot_price=last_c,
+                            direction=sig_dir,
+                            now=dt_py + timedelta(minutes=1),
+                            available_margin=capital,
+                            require_real_data=False,
+                            use_live_bus=False,
+                        )
+                        disp_sym = _plan.get("contract_symbol") or get_canonical_contract_info("BANKNIFTY", last_c, sig_dir, dt_py)["display_symbol"]
+                        prem = float(_plan.get("est_prem") or 35.0)
+                    else:
+                        info = get_canonical_contract_info("BANKNIFTY", last_c, sig_dir, dt_py)
+                        disp_sym = info["display_symbol"]
+                        prem, _ = estimate_option_premium("BANKNIFTY", last_c, info["strike"], info["option_type"], dt_py)
+                        prem = max(35.0, round(prem, 2))
 
                     entry_dt = dt_py + timedelta(minutes=1)
                     active_trade = {
@@ -2942,7 +2958,7 @@ class AITraderBacktestEngine:
                         "ist_entry": entry_dt,
                         "ist_exit": None,
                         "entry_idx": i,
-                        "symbol": info["display_symbol"],
+                        "symbol": disp_sym,
                         "direction": sig_dir,
                         "strategy": strat_name,
                         "entry_price": round(last_c, 2),

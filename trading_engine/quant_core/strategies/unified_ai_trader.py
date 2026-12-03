@@ -2737,6 +2737,96 @@ class UnifiedAITraderStrategy:
         }
 
     @staticmethod
+    def build_banknifty_entry_plan(
+        spot_price: float,
+        direction: str,
+        now: datetime,
+        available_margin: float,
+        broker_adapter: Optional[Any] = None,
+        require_real_data: bool = False,
+        use_live_bus: bool = False,
+        risk_pct: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Shared BANKNIFTY ATM option contract, pricing, and risk sizing (S-04 SSOT)."""
+        from trading_engine.core.trading_rules import get_lot_size, get_max_lots
+        from trading_engine.quant_core.option_pricing import estimate_option_premium, get_canonical_contract_info
+
+        cfg = BANKNIFTY_STRATEGY_CONFIG
+        lot_size = get_lot_size("BANKNIFTY") or int(cfg["lot_size"])
+        max_lots = get_max_lots("BANKNIFTY") or int(cfg["max_lots"])
+        eff_risk_pct = float(risk_pct) if risk_pct is not None else float(cfg["risk_pct"])
+
+        c_info = get_canonical_contract_info("BANKNIFTY", spot_price, direction, now, otm_steps=0)
+        atm_strike = int(c_info["strike"])
+        opt_type = c_info["option_type"]
+        disp_symbol = c_info["display_symbol"]
+        can_symbol = c_info.get("canonical_symbol") or disp_symbol
+        exp_val = c_info.get("expiry_date")
+        exp_dt = datetime.strptime(str(exp_val)[:10], "%Y-%m-%d") if exp_val else now
+
+        est_prem, pricing_source = estimate_option_premium(
+            underlying="BANKNIFTY",
+            underlying_price=spot_price,
+            strike=atm_strike,
+            option_type=opt_type,
+            current_dt=now,
+            broker_adapter=broker_adapter,
+            exact_symbol=can_symbol,
+            exact_expiry=exp_dt,
+            use_live_bus=use_live_bus,
+            require_real_data=require_real_data,
+        )
+
+        if require_real_data and pricing_source not in REAL_DATA_PRICING_SOURCES:
+            return {
+                "allowed": False,
+                "reason": f"Real live market quote unavailable for BANKNIFTY {can_symbol}.",
+                "required_margin": 0.0,
+                "symbol": "BANKNIFTY",
+                "strike": atm_strike,
+                "option_type": opt_type,
+                "pricing_source": pricing_source,
+            }
+
+        est_prem = max(35.0, round(float(est_prem or 0.0), 2))
+        cost_1_lot = est_prem * lot_size
+        max_affordable = int(available_margin // cost_1_lot) if available_margin > 0 else 0
+        risk_per_lot = float(cfg["opt_sl_pts"]) * lot_size
+        desired_lots = UnifiedAITraderStrategy.calculate_lots(available_margin, eff_risk_pct, risk_per_lot, max_lots=max_lots)
+        lots = max(1, min(max_affordable, desired_lots)) if max_affordable >= 1 else 0
+        units = lots * lot_size
+        required_margin = round(lots * cost_1_lot, 2)
+        allowed = (lots >= 1) and (required_margin <= available_margin)
+        reason = "OK" if allowed else f"Insufficient margin (1 lot requires ₹{cost_1_lot:,.2f}, Available: ₹{available_margin:,.2f})"
+
+        is_call = opt_type == "CE"
+        return {
+            "symbol": "BANKNIFTY",
+            "exchange": "NSE",
+            "direction": direction,
+            "spot_price": spot_price,
+            "contract_symbol": can_symbol,
+            "display_symbol": disp_symbol,
+            "strike": atm_strike,
+            "option_type": opt_type,
+            "expiry_date": exp_dt.strftime("%Y-%m-%d"),
+            "lot_size": lot_size,
+            "est_prem": est_prem,
+            "pricing_source": pricing_source,
+            "lots": lots,
+            "units": units,
+            "required_margin": required_margin,
+            "allowed": allowed,
+            "reason": reason,
+            "target_opt_pts": cfg["opt_tgt_pts"],
+            "sl_opt_pts": cfg["opt_sl_pts"],
+            "target_opt": round(est_prem + cfg["opt_tgt_pts"], 2),
+            "sl_opt": round(max(1.0, est_prem - cfg["opt_sl_pts"]), 2),
+            "target_underlying": round(spot_price + cfg["tgt_u"], 2) if is_call else round(spot_price - cfg["tgt_u"], 2),
+            "sl_underlying": round(spot_price - cfg["sl_u"], 2) if is_call else round(spot_price + cfg["sl_u"], 2),
+        }
+
+    @staticmethod
     def evaluate_sensex_position_exit(
         entry_u: float,
         direction: str,
