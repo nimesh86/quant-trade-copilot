@@ -3120,7 +3120,8 @@ class PaperTradeDaemon:
                 feed_adapter = adapters_map.get(get_feed_broker_for_symbol("CRUDEOIL"))
             if feed_adapter is None:
                 feed_adapter = getattr(self, "broker_adapter", None)
-            strict_real = True
+            from trading_engine.core.trading_rules import should_require_real_option_data
+            strict_real = should_require_real_option_data("PAPER")
             plan = self.strategy_evaluator.build_crude_entry_plan(
                 spot_price=current_price,
                 direction=direction,
@@ -3139,7 +3140,7 @@ class PaperTradeDaemon:
                 )
                 return
 
-            if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+            if strict_real and plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
                 logger.warning(
                     f"❌ [COMMODITY PAPER TRADE ABORTED] Real market quote unavailable ({plan.get('pricing_source')}). Synthetic fallback prohibited in Paper Trading."
                 )
@@ -3341,7 +3342,8 @@ class PaperTradeDaemon:
         if feed_adapter is None:
             feed_adapter = getattr(self, "broker_adapter", None)
 
-        strict_real = True
+        from trading_engine.core.trading_rules import should_require_real_option_data
+        strict_real = should_require_real_option_data("PAPER")
 
         plan = self.strategy_evaluator.build_gold_entry_plan(
             spot_price=current_price,
@@ -3362,7 +3364,7 @@ class PaperTradeDaemon:
             )
             return
 
-        if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+        if strict_real and plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
             logger.warning(
                 f"❌ [GOLD PAPER TRADE ABORTED] Real market quote unavailable ({plan.get('pricing_source')}). Synthetic fallback prohibited in Paper Trading."
             )
@@ -3525,7 +3527,8 @@ class PaperTradeDaemon:
             feed_adapter = adapters_map.get(get_feed_broker_for_symbol("NIFTY"))
         if feed_adapter is None:
             feed_adapter = getattr(self, "broker_adapter", None)
-        strict_real = True
+        from trading_engine.core.trading_rules import should_require_real_option_data
+        strict_real = should_require_real_option_data("PAPER")
 
         nifty_bars_hist = self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50") or []
         plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
@@ -3551,7 +3554,7 @@ class PaperTradeDaemon:
             )
             return
 
-        if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+        if strict_real and plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
             logger.warning(
                 f"❌ [PAPER TRADE ABORTED] Real market quote unavailable ({plan.get('pricing_source')}). Synthetic fallback prohibited in Paper Trading."
             )
@@ -3666,13 +3669,15 @@ class PaperTradeDaemon:
         if feed_adapter is None:
             feed_adapter = getattr(self, "broker_adapter", None)
 
+        from trading_engine.core.trading_rules import should_require_real_option_data
+        strict_real = should_require_real_option_data("PAPER")
         plan = UnifiedAITraderStrategy.build_sensex_entry_plan(
             spot_price=spot_price,
             direction=direction,
             now=now,
             available_margin=self.equity_available_capital,
             broker_adapter=feed_adapter,
-            require_real_data=True,
+            require_real_data=strict_real,
             use_live_bus=True,
             risk_pct=self.risk_pct,
         )
@@ -3684,7 +3689,7 @@ class PaperTradeDaemon:
             )
             return
 
-        if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+        if strict_real and plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
             logger.warning(
                 f"❌ [PAPER SENSEX ABORTED] Real market quote unavailable ({plan.get('pricing_source')}). Synthetic fallback prohibited in Paper Trading."
             )
@@ -3812,13 +3817,15 @@ class PaperTradeDaemon:
         if feed_adapter is None:
             feed_adapter = getattr(self, "broker_adapter", None)
 
+        from trading_engine.core.trading_rules import should_require_real_option_data
+        strict_real = should_require_real_option_data("PAPER")
         plan = UnifiedAITraderStrategy.build_banknifty_entry_plan(
             spot_price=spot_price,
             direction=direction,
             now=now,
             available_margin=self.equity_available_capital,
             broker_adapter=feed_adapter,
-            require_real_data=True,
+            require_real_data=strict_real,
             use_live_bus=True,
             risk_pct=self.risk_pct,
         )
@@ -3827,7 +3834,7 @@ class PaperTradeDaemon:
             logger.warning(f"❌ [PAPER BANKNIFTY ABORTED] {plan['reason']}")
             return
 
-        if plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
+        if strict_real and plan.get("pricing_source") not in REAL_DATA_PRICING_SOURCES:
             logger.warning(f"❌ [PAPER BANKNIFTY ABORTED] Real market quote unavailable ({plan.get('pricing_source')}).")
             return
 

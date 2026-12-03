@@ -391,3 +391,19 @@ def resolve_recompute_signals(params: Optional[Dict[str, Any]] = None) -> bool:
         return is_switch_enabled("s01_default_recompute_signals", True)
     except Exception:
         return True
+
+
+def should_require_real_option_data(execution_mode: str = "PAPER") -> bool:
+    """
+    Shared P-02 gate:
+      - LIVE mode always requires real market quotes (safety).
+      - PAPER / BACKTEST read p02_require_real_data_only from sync_switches
+        (False = allow Black-Scholes fallback when quotes missing, matching Backtest).
+    """
+    if str(execution_mode or "").strip().upper() == "LIVE":
+        return True
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        return is_switch_enabled("p02_require_real_data_only", False)
+    except Exception:
+        return False
