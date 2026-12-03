@@ -407,3 +407,22 @@ def should_require_real_option_data(execution_mode: str = "PAPER") -> bool:
         return is_switch_enabled("p02_require_real_data_only", False)
     except Exception:
         return False
+
+
+def get_market_slippage_per_side(symbol: str, execution_mode: str = "PAPER") -> float:
+    """
+    Shared P-05 market-order slippage per side (entry ask + slip, exit bid - slip).
+    LIVE mode returns 0.0 (real broker fills already reflect market slippage).
+    BACKTEST / PAPER read p05_apply_market_slippage from sync_switches:
+      - SENSEX: ₹1.50/side
+      - NIFTY / others: ₹0.50/side
+    """
+    if str(execution_mode or "").strip().upper() == "LIVE":
+        return 0.0
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if not is_switch_enabled("p05_apply_market_slippage", True):
+            return 0.0
+    except Exception:
+        return 0.0
+    return 1.50 if "SENSEX" in str(symbol or "").upper() else 0.50

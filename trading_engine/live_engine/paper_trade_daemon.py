@@ -3564,7 +3564,8 @@ class PaperTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        est_prem = plan["est_prem"]
+        from trading_engine.core.trading_rules import get_market_slippage_per_side
+        est_prem = round(float(plan["est_prem"]) + get_market_slippage_per_side("NIFTY", "PAPER"), 2)
         lots = plan["lots"]
         units = plan["units"]
         target_px = plan["target_px"]
@@ -3699,7 +3700,8 @@ class PaperTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        est_prem = plan["est_prem"]
+        from trading_engine.core.trading_rules import get_market_slippage_per_side
+        est_prem = round(float(plan["est_prem"]) + get_market_slippage_per_side("SENSEX", "PAPER"), 2)
         lots = plan["lots"]
         units = plan["units"]
         target_px = plan["target_opt"]
@@ -3945,9 +3947,22 @@ class PaperTradeDaemon:
             or " CE" in str(pos.get("contract", ""))
         )
 
-        if opt_pts is not None:
+        if is_option:
+            from trading_engine.core.trading_rules import get_market_slippage_per_side
+            _exit_slip = get_market_slippage_per_side(pos.get("symbol", ""), "PAPER")
+            if _exit_slip > 0:
+                if opt_pts is not None:
+                    exit_price = max(0.05, round(float(pos["entry_price"]) + float(opt_pts) - _exit_slip, 2))
+                else:
+                    exit_price = max(0.05, round(float(exit_price) - _exit_slip, 2))
+                pts = round(exit_price - pos["entry_price"], 2)
+            elif opt_pts is not None:
+                pts = round(opt_pts, 2)
+            else:
+                pts = round(exit_price - pos["entry_price"], 2)
+        elif opt_pts is not None:
             pts = round(opt_pts, 2)
-        elif not is_option and pos.get("trend") in ("BEARISH", "SHORT", "PUT") and pos.get("segment") == "MCX Commodity":
+        elif pos.get("trend") in ("BEARISH", "SHORT", "PUT") and pos.get("segment") == "MCX Commodity":
             pts = round(pos["entry_price"] - exit_price, 2)
         else:
             pts = round(exit_price - pos["entry_price"], 2)

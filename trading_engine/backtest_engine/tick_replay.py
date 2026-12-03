@@ -49,7 +49,8 @@ class OptionTickReplayer:
 
     @staticmethod
     def market_slippage_per_side(symbol: str) -> float:
-        return 1.50 if "SENSEX" in str(symbol).upper() else 0.50
+        from trading_engine.core.trading_rules import get_market_slippage_per_side
+        return get_market_slippage_per_side(symbol, execution_mode="BACKTEST")
 
     @staticmethod
     def _advance_paper_trailing_sl(

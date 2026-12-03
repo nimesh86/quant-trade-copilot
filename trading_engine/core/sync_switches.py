@@ -37,7 +37,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "p02_require_real_data_only": False,
     "p03_unified_tgt_pct": 0.50,
     "p04_gold_options_mode": True,
-    "p05_apply_market_slippage": False,
+    "p05_apply_market_slippage": True,
 
     # 4. Exit & Trailing Stop-Loss
     "e01_crude_gold_tick_trailing": True,
@@ -66,6 +66,11 @@ def load_sync_switches(overrides: Dict[str, Any] | None = None) -> Dict[str, Any
     if overrides:
         cfg.update(overrides)
     return cfg
+
+
+def is_switch_enabled(name: str, default: bool = True) -> bool:
+    """Return boolean state of a named sync switch."""
+    return bool(load_sync_switches().get(name, default))
 
 
 def save_sync_switches(switches: Dict[str, Any]) -> Path:
