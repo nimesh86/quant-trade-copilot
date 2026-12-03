@@ -2306,11 +2306,13 @@ class PaperTradeDaemon:
                             f"SL locked at ₹{pos['sl']:.2f} (+{pos.get('opt_trail_pts', cfg['opt_trail_pts']):.0f} pts Option)"
                         )
                     if exit_reason:
+                        _is_sl = ("SL" in exit_reason) or ("Stop Loss" in exit_reason)
+                        _ex_px = float(pos.get("sl") or ltp) if _is_sl else float(pos.get("target") or ltp)
                         self._close_active_trade(
                             reason=exit_reason,
-                            exit_price=ltp,
+                            exit_price=_ex_px,
                             exit_time=now,
-                            opt_pts=pts_opt,
+                            opt_pts=round(_ex_px - pos["entry_price"], 2),
                             trade_to_close=pos
                         )
                         continue
@@ -2384,11 +2386,13 @@ class PaperTradeDaemon:
                             f"SL locked at ₹{pos['sl']:.2f} (+{pos.get('opt_trail_pts', cfg['opt_trail_pts']):.0f} pts Option)"
                         )
                     if exit_reason:
+                        _is_sl = ("SL" in exit_reason) or ("Stop Loss" in exit_reason)
+                        _ex_px = float(pos.get("sl") or ltp) if _is_sl else float(pos.get("target") or ltp)
                         self._close_active_trade(
                             reason=exit_reason,
-                            exit_price=ltp,
+                            exit_price=_ex_px,
                             exit_time=now,
-                            opt_pts=pts_opt,
+                            opt_pts=round(_ex_px - pos["entry_price"], 2),
                             trade_to_close=pos
                         )
                         continue

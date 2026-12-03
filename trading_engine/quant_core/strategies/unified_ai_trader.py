@@ -3007,14 +3007,14 @@ class UnifiedAITraderStrategy:
             sl_level = (entry_px + opt_trail_pts) if pos.get("trail_active") else (entry_px - opt_sl_pts)
 
         if opt_ltp >= tgt_level:
-            return f"Target Hit (+{tgt_pts_val:.0f} pts Option)", float(opt_ltp), trail_newly_activated
+            return f"Target Hit (+{tgt_pts_val:.0f} pts Option)", round(float(tgt_level), 2), trail_newly_activated
         if opt_ltp <= sl_level:
             reason = (
                 f"Trailing SL Hit (+{round(sl_level - entry_px, 1):.1f} pts Option)"
                 if pos.get("trail_active")
                 else f"Stop Loss Hit (-{opt_sl_pts:.0f} pts Option)"
             )
-            return reason, float(opt_ltp), trail_newly_activated
+            return reason, round(float(sl_level), 2), trail_newly_activated
         return None, float(opt_ltp), trail_newly_activated
 
     def prepare_sensex_indicator_frame(
