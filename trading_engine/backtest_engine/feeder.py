@@ -45,7 +45,17 @@ class BacktestFeeder:
         Returns cleaned DataFrame with columns: ['timestamp', 'open', 'high', 'low', 'close', 'volume']
         Automatically sanitizes broker placeholder artifacts (e.g. daily low 23053.1).
         """
-        norm_symbol = "NIFTY" if "NIFTY" in symbol.upper() else symbol.upper()
+        sym_u = symbol.upper().strip()
+        _SPOT_MAP = {
+            "NIFTY": "NIFTY", "NIFTY50": "NIFTY", "NIFTY 50": "NIFTY",
+            "BANKNIFTY": "BANKNIFTY", "CNXBANK": "BANKNIFTY", "CNXBAN": "BANKNIFTY", "NIFTY BANK": "BANKNIFTY",
+            "SENSEX": "SENSEX", "BSESEN": "SENSEX", "BSE SENSEX": "SENSEX",
+            "CRUDEOIL": "CRUDEOIL", "CRUDEOILM": "CRUDEOIL",
+            "GOLD": "GOLD", "GOLDM": "GOLD",
+        }
+        norm_symbol = _SPOT_MAP.get(sym_u)
+        if norm_symbol is None:
+            raise ValueError(f"Not a spot index symbol: {symbol}")
         df = self.data_client.fetch_candles_for_date_range(norm_symbol, start_date, end_date)
         
         if df.empty:
@@ -58,32 +68,65 @@ class BacktestFeeder:
         elif "time" in df.columns:
             df["timestamp"] = pd.to_datetime(df["time"])
 
+        _ALLOWED_SPOT_ALIASES = {
+            "NIFTY": {"NIFTY", "NIFTY 50", "NIFTY50"},
+            "BANKNIFTY": {"BANKNIFTY", "NIFTY BANK", "CNXBAN", "CNXBANK"},
+            "SENSEX": {"SENSEX", "BSESEN", "BSE SENSEX"},
+            "CRUDEOIL": {"CRUDEOIL", "CRUDEOILM"},
+            "GOLD": {"GOLD", "GOLDM"},
+        }
+        if "symbol" in df.columns:
+            allowed_syms = _ALLOWED_SPOT_ALIASES.get(norm_symbol, {norm_symbol})
+            sym_series = df["symbol"].fillna(norm_symbol).replace("", norm_symbol)
+            bad = df[~sym_series.astype(str).str.upper().str.strip().isin(allowed_syms)]
+            if not bad.empty:
+                raise ValueError(f"{len(bad)} non-{norm_symbol} rows in spot feed, e.g. {bad['symbol'].unique()[:3]}")
+        if df["timestamp"].duplicated().any():
+            raise ValueError(f"duplicate timestamps in {norm_symbol} spot feed")
+
         df = df.sort_values("timestamp").reset_index(drop=True)
 
-        # Automatic Data Cleansing & Outlier Sanitization
-        n_rows = len(df)
-        for i in range(n_rows):
-            op = float(df.at[i, "open"])
-            cl = float(df.at[i, "close"])
-            hi = float(df.at[i, "high"])
-            lo = float(df.at[i, "low"])
+        # Price sanity check: detect single-bar source-switch spikes (>30 pts jump that reverts next bar)
+        if norm_symbol == "NIFTY" and len(df) >= 3:
+            closes = df["close"].astype(float).values
+            for idx in range(1, len(closes) - 1):
+                jump_in = closes[idx] - closes[idx - 1]
+                jump_out = closes[idx + 1] - closes[idx]
+                if abs(jump_in) > 30.0 and (jump_in * jump_out < 0) and abs(jump_out) > 20.0:
+                    print(
+                        f"⚠️ [BacktestFeeder] Possible source-switch spike in {norm_symbol} at {df.at[idx, 'timestamp']}: "
+                        f"{closes[idx - 1]:.2f} -> {closes[idx]:.2f} -> {closes[idx + 1]:.2f}",
+                        flush=True,
+                    )
 
-            # Fix glitch open (< 23100 for Nifty)
-            if op < 23100.0 and i > 0 and cl > 23100.0:
-                op = float(df.at[i - 1, "close"])
-                df.at[i, "open"] = op
+        # Automatic Data Cleansing & Outlier Sanitization for NIFTY (D-05 SSOT)
+        if norm_symbol == "NIFTY":
+            from trading_engine.core.trading_rules import sanitize_nifty_bar
+            n_rows = len(df)
+            modified_bars = 0
+            for i in range(n_rows):
+                prev_cl = float(df.at[i - 1, "close"]) if i > 0 else None
+                bar_d = {
+                    "open": float(df.at[i, "open"]),
+                    "high": float(df.at[i, "high"]),
+                    "low": float(df.at[i, "low"]),
+                    "close": float(df.at[i, "close"]),
+                }
+                clean_d, bar_modified = sanitize_nifty_bar(bar_d, prev_close=prev_cl)
+                if bar_modified:
+                    df.at[i, "open"] = clean_d["open"]
+                    df.at[i, "high"] = clean_d["high"]
+                    df.at[i, "low"] = clean_d["low"]
+                    df.at[i, "close"] = clean_d["close"]
+                    modified_bars += 1
+            if modified_bars > 0:
+                print(f"🧹 [BacktestFeeder] Sanitized {modified_bars}/{n_rows} NIFTY bars", flush=True)
 
-            # Fix corrupt low spikes (e.g. 23053.1 daily/52-week low floor)
-            body_min = min(op, cl)
-            body_max = max(op, cl)
-            if lo < (body_min - 50.0) or (lo == 23053.1 and body_min > 23300.0):
-                wick = max(0.5, (hi - body_max) * 0.4)
-                lo = round(body_min - wick, 2)
-                df.at[i, "low"] = lo
-
-            # Ensure high is valid
-            if hi < body_max:
-                df.at[i, "high"] = round(body_max + 0.5, 2)
+        if norm_symbol in ("NIFTY", "NIFTY 50", "SENSEX", "BSESEN", "BANKNIFTY") and "timestamp" in df.columns and not df.empty:
+            _hm = pd.to_datetime(df["timestamp"]).dt.strftime("%H:%M")
+            _reg = df[(_hm >= "09:15") & (_hm <= "15:29")]
+            if not _reg.empty:
+                df = _reg.reset_index(drop=True)
 
         return df
 

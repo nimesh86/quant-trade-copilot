@@ -330,3 +330,46 @@ def normalize_cumulative_bar_volumes(bars: List[Dict[str, Any]]) -> Tuple[List[D
         prev_date = d_str
         prev_raw = raw_v
     return bars, last_raw_vol
+
+
+def sanitize_nifty_bar(
+    bar: Dict[str, Any],
+    prev_close: Optional[float] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Shared NIFTY spot outlier sanitizer (D-05) used by BacktestFeeder, PaperTradeDaemon,
+    and LiveTradeDaemon when d05_sanitize_nifty_bars=True.
+    Fixes glitch opens (< 23100), corrupt low wicks (< body_min - 50 or 23053.1 floor),
+    and ensures high >= max(open, close).
+    """
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if not is_switch_enabled("d05_sanitize_nifty_bars", True):
+            return bar, False
+    except Exception:
+        pass
+
+    op = float(bar.get("open", 0.0) or 0.0)
+    cl = float(bar.get("close", 0.0) or 0.0)
+    hi = float(bar.get("high", 0.0) or 0.0)
+    lo = float(bar.get("low", 0.0) or 0.0)
+    modified = False
+
+    if op < 23100.0 and prev_close is not None and cl > 23100.0:
+        op = float(prev_close)
+        bar["open"] = op
+        modified = True
+
+    body_min = min(op, cl)
+    body_max = max(op, cl)
+    if lo < (body_min - 50.0) or (lo == 23053.1 and body_min > 23300.0):
+        wick = max(0.5, (hi - body_max) * 0.4)
+        lo = round(body_min - wick, 2)
+        bar["low"] = lo
+        modified = True
+
+    if hi < body_max:
+        bar["high"] = round(body_max + 0.5, 2)
+        modified = True
+
+    return bar, modified

@@ -24,7 +24,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "d03_normalize_delta_volume": True,
     "d04_evaluate_gap_bars": False,
     "d04_entry_on_bar_close": True,
-    "d05_sanitize_nifty_bars": False,
+    "d05_sanitize_nifty_bars": True,
 
     # 2. Signal & Strategy Evaluation
     "s01_default_recompute_signals": False,

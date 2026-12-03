@@ -1827,6 +1827,10 @@ class LiveTradeDaemon:
                 self.bar_history[symbol] = []
             if self.bar_history[symbol] and self.bar_history[symbol][-1].get("timestamp") == bar.get("timestamp"):
                 return
+            if symbol in ("NIFTY", "NIFTY 50"):
+                from trading_engine.core.trading_rules import sanitize_nifty_bar
+                _prev_cl = float(self.bar_history[symbol][-1]["close"]) if self.bar_history[symbol] else None
+                bar, _ = sanitize_nifty_bar(bar, prev_close=_prev_cl)
             self.bar_history[symbol].append(bar)
             from trading_engine.core.trading_rules import get_warmup_bar_limits
             _, _max_hist = get_warmup_bar_limits(symbol)

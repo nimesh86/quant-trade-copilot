@@ -2783,6 +2783,10 @@ class PaperTradeDaemon:
             # Strictly prevent duplicate bar timestamps in history
             if self.bar_history[symbol] and self.bar_history[symbol][-1].get("timestamp") == bar.get("timestamp"):
                 return
+            if symbol in ("NIFTY", "NIFTY 50"):
+                from trading_engine.core.trading_rules import sanitize_nifty_bar
+                _prev_cl = float(self.bar_history[symbol][-1]["close"]) if self.bar_history[symbol] else None
+                bar, _ = sanitize_nifty_bar(bar, prev_close=_prev_cl)
             self.bar_history[symbol].append(bar)
             if gap_bars:
                 for fb in gap_bars:
