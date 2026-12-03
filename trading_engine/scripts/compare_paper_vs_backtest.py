@@ -193,6 +193,14 @@ def run_backtest_case(symbol: str, date_from: str, date_to: str, capital: float)
                 "exit_time": t.get("exitTime") or str(t.get("exit_time", ""))[-8:],
                 "contract": t.get("contract") or t.get("contract_symbol", ""),
                 "exit_reason": t.get("reason") or t.get("exit_reason", ""),
+                "entry_price": float(t.get("entry_price", t.get("entryRate", 0.0)) or 0.0),
+                "exit_price": float(t.get("exit_price", t.get("exitRate", 0.0)) or 0.0),
+                "target": float(t.get("target", 0.0) or 0.0),
+                "sl": float(t.get("stop_loss", t.get("stopLoss", 0.0)) or 0.0),
+                "lots": int(t.get("lots", 0) or 0),
+                "units": int(t.get("units", 0) or 0),
+                "gross_pnl": float(t.get("gross", t.get("gross_pnl_inr", 0.0)) or 0.0),
+                "charges": float(t.get("charges", t.get("total_charges_inr", 0.0)) or 0.0),
                 "net_pnl": float(t.get("net", t.get("net_pnl", t.get("net_pnl_inr", 0.0))) or 0.0),
             })
         else:
@@ -202,14 +210,24 @@ def run_backtest_case(symbol: str, date_from: str, date_to: str, capital: float)
                 "exit_time": getattr(t, "exit_time", ""),
                 "contract": getattr(t, "contract_symbol", ""),
                 "exit_reason": getattr(t, "exit_reason", ""),
-                "net_pnl": getattr(t, "net_pnl", 0.0),
+                "entry_price": float(getattr(t, "entry_price", 0.0) or 0.0),
+                "exit_price": float(getattr(t, "exit_price", 0.0) or 0.0),
+                "target": float(getattr(t, "target", 0.0) or 0.0),
+                "sl": float(getattr(t, "stop_loss", 0.0) or 0.0),
+                "lots": int(getattr(t, "lots", 0) or 0),
+                "units": int(getattr(t, "units", 0) or 0),
+                "gross_pnl": float(getattr(t, "gross_pnl", 0.0) or 0.0),
+                "charges": float(getattr(t, "charges", 0.0) or 0.0),
+                "net_pnl": float(getattr(t, "net_pnl", 0.0) or 0.0),
             })
+    ending_cap = float(s.get("finalCapital", capital + sum(x["net_pnl"] for x in trades)))
     return {
         "trades_count": s.get("totalTrades", len(trades)),
         "wins": s.get("wins", 0),
         "win_rate": s.get("winRate", 0.0),
         "net_pnl": s.get("netPnl", 0.0),
         "max_dd": s.get("maxDrawdown", 0.0),
+        "ending_capital": ending_cap,
         "trades": trades,
     }
 
@@ -376,17 +394,27 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
             "exit_time": t.get("exit_time", ""),
             "contract": t.get("contract", ""),
             "exit_reason": t.get("reason", t.get("exit_reason", "")),
-            "net_pnl": float(t.get("net", t.get("net_pnl", 0.0))),
+            "entry_price": float(t.get("entry_price", t.get("entry", 0.0)) or 0.0),
+            "exit_price": float(t.get("exit_price", t.get("exit", 0.0)) or 0.0),
+            "target": float(t.get("target", 0.0) or 0.0),
+            "sl": float(t.get("sl", t.get("stop_loss", 0.0)) or 0.0),
+            "lots": int(t.get("lots", 0) or 0),
+            "units": int(t.get("units", 0) or 0),
+            "gross_pnl": float(t.get("gross", t.get("gross_pnl", 0.0)) or 0.0),
+            "charges": float(t.get("charges", t.get("total_charges", 0.0)) or 0.0),
+            "net_pnl": float(t.get("net", t.get("net_pnl", 0.0)) or 0.0),
         })
 
     wins = sum(1 for t in trades if t["net_pnl"] > 0)
     net_pnl = round(sum(t["net_pnl"] for t in trades), 2)
     wr = round((wins / len(trades) * 100.0), 1) if trades else 0.0
+    ending_cap = float(d.commodity_capital if seg_key == "commodity" else d.equity_capital)
     return {
         "trades_count": len(trades),
         "wins": wins,
         "win_rate": wr,
         "net_pnl": net_pnl,
+        "ending_capital": ending_cap,
         "trades": trades,
     }
 
@@ -416,57 +444,133 @@ def _alignment_stats(bt_trades: List[Dict[str, Any]], pp_trades: List[Dict[str, 
     }
 
 
+def evaluate_checklist_gates(
+    symbol: str,
+    side: str,
+    trades: List[Dict[str, Any]],
+    capital: float,
+    ending_capital: Optional[float] = None,
+) -> Tuple[List[Dict[str, str]], List[str]]:
+    """Evaluate all config-driven gates from validation_acceptance_checklist.md and return item-level status."""
+    from trading_engine.core.trading_rules import DEFAULT_SEGMENT_RULES, get_instrument_spec
+
+    spec = get_instrument_spec(symbol)
+    lot_size = int(spec.get("lot_size", 1))
+    max_lots = int(spec.get("max_lots", 100))
+    seg = spec.get("segment", "index")
+    seg_rules = DEFAULT_SEGMENT_RULES.get(seg, {})
+    blocked_slots = seg_rules.get("blocked_time_slots", [])
+    streak_stop = int(seg_rules.get("loss_streak_stop", 3))
+
+    checks: Dict[str, List[str]] = {
+        "G1.1 Blocked Slots & Session Window": [],
+        "G1.2 Strict Causality (exit > entry)": [],
+        "G1.3 Hold-Duration vs PnL Plausibility": [],
+        "G2.1 Target Hit Bound (gross > 0)": [],
+        "G2.2 Stop Loss Hit Bound (gross < 0)": [],
+        "G2.3 Trailing SL Bound (gross >= 0)": [],
+        "G3.1 Lot-Size Multiple & Max Lots": [],
+        "G3.2 Margin <= Available Capital": [],
+        "G3.3 Ledger Conservation": [],
+        "G4.1 Gross PnL == (exit - entry) * units": [],
+        "G4.2 Net PnL == Gross PnL - Charges": [],
+        "G5.1 No Overlapping Same-Segment Trades": [],
+        "G5.2 Loss-Streak Hard Stop Respected": [],
+    }
+
+    prev_exit_dt: Optional[datetime] = None
+    running_cap = float(capital)
+    consec_losses_by_day: Dict[str, int] = {}
+
+    for idx, t in enumerate(trades, 1):
+        tag = f"{symbol} {side} #{idx}"
+        d_str = str(t.get("date", "")).strip()
+        en_s = str(t.get("entry_time", "")).strip()
+        ex_s = str(t.get("exit_time", "")).strip()
+        reason = str(t.get("exit_reason", ""))
+        en_px = float(t.get("entry_price", 0.0) or 0.0)
+        ex_px = float(t.get("exit_price", 0.0) or 0.0)
+        lots = int(t.get("lots", 0) or 0)
+        units = int(t.get("units", 0) or 0)
+        gross = float(t.get("gross_pnl", 0.0) or 0.0)
+        charges = float(t.get("charges", 0.0) or 0.0)
+        net = float(t.get("net_pnl", 0.0) or 0.0)
+
+        # Gate 1
+        try:
+            en_dt = datetime.strptime(f"{d_str} {en_s}", "%Y-%m-%d %H:%M:%S")
+            ex_dt = datetime.strptime(f"{d_str} {ex_s}", "%Y-%m-%d %H:%M:%S")
+            if ex_dt <= en_dt:
+                checks["G1.2 Strict Causality (exit > entry)"].append(f"{tag}: {en_s} -> {ex_s}")
+            if prev_exit_dt is not None and en_dt < prev_exit_dt:
+                checks["G5.1 No Overlapping Same-Segment Trades"].append(f"{tag}: {en_dt} < {prev_exit_dt}")
+            prev_exit_dt = ex_dt
+            hold_secs = (ex_dt - en_dt).total_seconds()
+            if hold_secs < 5 and abs(net) > max(capital * 0.10, 5000.0):
+                checks["G1.3 Hold-Duration vs PnL Plausibility"].append(f"{tag}: ₹{net:+,.2f} in {hold_secs:.1f}s")
+        except Exception:
+            checks["G1.2 Strict Causality (exit > entry)"].append(f"{tag}: invalid ts ({d_str} {en_s} -> {ex_s})")
+
+        en_hhmm = en_s[:5]
+        for slot in blocked_slots:
+            if len(slot) == 2 and slot[0] <= en_hhmm < slot[1]:
+                checks["G1.1 Blocked Slots & Session Window"].append(f"{tag}: {en_hhmm} in {slot}")
+
+        # Gate 2
+        if "Target Hit" in reason and gross <= 0:
+            checks["G2.1 Target Hit Bound (gross > 0)"].append(f"{tag}: gross ₹{gross:+,.2f}")
+        if "Stop Loss Hit" in reason and gross >= 0:
+            checks["G2.2 Stop Loss Hit Bound (gross < 0)"].append(f"{tag}: gross ₹{gross:+,.2f}")
+        if "Trailing SL" in reason and gross < 0:
+            checks["G2.3 Trailing SL Bound (gross >= 0)"].append(f"{tag}: gross ₹{gross:+,.2f}")
+
+        # Gate 3
+        if units > 0:
+            if units % lot_size != 0 or lots < 1 or lots > max_lots:
+                checks["G3.1 Lot-Size Multiple & Max Lots"].append(f"{tag}: lots={lots}, units={units}, lot_size={lot_size}")
+            if en_px > 0 and (en_px * units) > (running_cap + 1.0):
+                checks["G3.2 Margin <= Available Capital"].append(f"{tag}: margin ₹{en_px*units:,.2f} > cap ₹{running_cap:,.2f}")
+        running_cap += net
+
+        # Gate 4
+        if units > 0 and en_px > 0 and ex_px > 0:
+            exp_gross = round((ex_px - en_px) * units, 2)
+            # Allow small rounding/slippage tolerance when exit_price is raw or slipped
+            if abs(exp_gross - gross) > max(5.0, abs(exp_gross) * 0.02):
+                checks["G4.1 Gross PnL == (exit - entry) * units"].append(f"{tag}: got ₹{gross:,.2f}, exp ₹{exp_gross:,.2f}")
+        if charges < 0 or abs((gross - charges) - net) > 1.0:
+            checks["G4.2 Net PnL == Gross PnL - Charges"].append(f"{tag}: gross={gross}, chg={charges}, net={net}")
+
+        # Gate 5: loss streak
+        cur_streak = consec_losses_by_day.get(d_str, 0)
+        if cur_streak >= streak_stop:
+            checks["G5.2 Loss-Streak Hard Stop Respected"].append(f"{tag}: entered after {cur_streak} consecutive losses on {d_str}")
+        consec_losses_by_day[d_str] = (cur_streak + 1) if net < 0 else 0
+
+    if ending_capital is not None:
+        exp_end = round(capital + sum(float(t.get("net_pnl", 0.0) or 0.0) for t in trades), 2)
+        if abs(ending_capital - exp_end) > 2.0:
+            checks["G3.3 Ledger Conservation"].append(f"{symbol} {side}: end ₹{ending_capital:,.2f} != exp ₹{exp_end:,.2f}")
+
+    rows: List[Dict[str, str]] = []
+    all_failures: List[str] = []
+    for item, errs in checks.items():
+        status = "PASS" if not errs else "FAIL"
+        detail = f"{len(trades)} trades checked" if not errs else "; ".join(errs[:3])
+        rows.append({"item": item, "status": status, "detail": detail})
+        all_failures.extend(errs)
+    return rows, all_failures
+
+
 def validate_trades_against_checklist(
     symbol: str,
     side: str,
     trades: List[Dict[str, Any]],
     capital: float,
+    ending_capital: Optional[float] = None,
 ) -> List[str]:
-    """Generic, config-driven sanity & acceptance checks for a trade list."""
-    from trading_engine.core.trading_rules import DEFAULT_SEGMENT_RULES, get_instrument_spec
-
-    failures: List[str] = []
-    spec = get_instrument_spec(symbol)
-    seg = spec.get("segment", "index")
-    seg_rules = DEFAULT_SEGMENT_RULES.get(seg, {})
-    blocked_slots = seg_rules.get("blocked_time_slots", [])
-
-    prev_exit_dt: Optional[datetime] = None
-    for idx, t in enumerate(trades, 1):
-        d_str = str(t.get("date", "")).strip()
-        en_s = str(t.get("entry_time", "")).strip()
-        ex_s = str(t.get("exit_time", "")).strip()
-        pnl = float(t.get("net_pnl", 0.0) or 0.0)
-        reason = str(t.get("exit_reason", ""))
-
-        try:
-            en_dt = datetime.strptime(f"{d_str} {en_s}", "%Y-%m-%d %H:%M:%S")
-            ex_dt = datetime.strptime(f"{d_str} {ex_s}", "%Y-%m-%d %H:%M:%S")
-        except Exception:
-            failures.append(f"{symbol} {side} #{idx}: invalid timestamp ({d_str} {en_s} -> {ex_s})")
-            continue
-
-        if ex_dt <= en_dt:
-            failures.append(f"{symbol} {side} #{idx}: exit_time <= entry_time ({en_s} -> {ex_s})")
-
-        if prev_exit_dt is not None and en_dt < prev_exit_dt:
-            failures.append(f"{symbol} {side} #{idx}: overlapping trade ({en_dt} < prev exit {prev_exit_dt})")
-        prev_exit_dt = ex_dt
-
-        en_hhmm = en_s[:5]
-        for slot in blocked_slots:
-            if len(slot) == 2 and slot[0] <= en_hhmm < slot[1]:
-                failures.append(f"{symbol} {side} #{idx}: entry {en_hhmm} inside configured blocked slot {slot}")
-
-        hold_secs = (ex_dt - en_dt).total_seconds()
-        if hold_secs < 5 and abs(pnl) > max(capital * 0.10, 5000.0):
-            failures.append(f"{symbol} {side} #{idx}: extreme PnL ₹{pnl:+,.2f} in {hold_secs:.1f}s")
-
-        if "Target Hit" in reason and pnl <= 0:
-            failures.append(f"{symbol} {side} #{idx}: '{reason}' with non-positive net_pnl ₹{pnl:+,.2f}")
-        if "Stop Loss Hit" in reason and pnl >= 0:
-            failures.append(f"{symbol} {side} #{idx}: '{reason}' with non-negative net_pnl ₹{pnl:+,.2f}")
-
+    """Compatibility wrapper returning flat failure list."""
+    _, failures = evaluate_checklist_gates(symbol, side, trades, capital, ending_capital=ending_capital)
     return failures
 
 
@@ -485,14 +589,26 @@ def generate_report(symbols_filter: Optional[List[str]] = None, output_path: Opt
 
     details: List[str] = ["", "## Trade-by-Trade Alignment", ""]
     all_failures: List[str] = []
+    checklist_rows: List[str] = [
+        "",
+        "## Validation Checklist Status",
+        "",
+        "| Run | Checklist Item | Status | Evidence |",
+        "| :--- | :--- | :---: | :--- |",
+    ]
     for sym, d1, d2, cap in DEFAULT_CASES:
         if symbols_filter and sym not in symbols_filter:
             continue
         bt = run_backtest_case(sym, d1, d2, cap)
         pp = run_paper_case(sym, d1, d2, cap)
         al = _alignment_stats(bt["trades"], pp["trades"])
-        all_failures.extend(validate_trades_against_checklist(sym, "BT", bt["trades"], cap))
-        all_failures.extend(validate_trades_against_checklist(sym, "PP", pp["trades"], cap))
+
+        for side_lbl, res_obj in (("BT", bt), ("PP", pp)):
+            rows, errs = evaluate_checklist_gates(sym, side_lbl, res_obj["trades"], cap, ending_capital=res_obj.get("ending_capital"))
+            all_failures.extend(errs)
+            for row in rows:
+                badge = "✅ PASS" if row["status"] == "PASS" else "❌ FAIL"
+                checklist_rows.append(f"| `{sym} {side_lbl}` | {row['item']} | {badge} | {row['detail']} |")
 
         bt_str = f"`{bt['trades_count']}T / {bt['win_rate']}% / ₹{bt['net_pnl']:+,.2f}`"
         pp_str = f"`{pp['trades_count']}T / {pp['win_rate']}% / ₹{pp['net_pnl']:+,.2f}`"
@@ -510,13 +626,7 @@ def generate_report(symbols_filter: Optional[List[str]] = None, output_path: Opt
             details.append(f"| PP | {idx} | {t['date']} | {t['entry_time']} | {t['exit_time']} | {t['contract']} | {t['exit_reason']} | ₹{t['net_pnl']:+,.2f} |")
         details.append("")
 
-    lines.extend(["", "## Validation Checklist Status"])
-    if all_failures:
-        lines.append("❌ **FAILED** — Simulator/Trade Validation Errors:")
-        for err in all_failures:
-            lines.append(f"- `{err}`")
-    else:
-        lines.append("✅ **PASSED** — All trades passed config-driven acceptance checks (`trading_engine/docs/validation_acceptance_checklist.md`).")
+    lines.extend(checklist_rows)
 
     lines.extend(details)
     lines.extend(["## Active Sync Switches", "```json"])
