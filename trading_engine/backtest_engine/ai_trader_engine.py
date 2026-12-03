@@ -3949,10 +3949,14 @@ class AITraderBacktestEngine:
                     act_rules["max_consec"], act_rules["cooldown_mins"], act_rules["pause_mins"],
                 )
 
-            # Step B: RESTRICTION WITHIN SAME SYMBOL
-            # If an active trade already exists for this symbol, skip this candidate!
-            if sym in active_trades:
-                continue
+            # Step B: RESTRICTION WITHIN SAME SYMBOL (or segment when R-01 disabled)
+            from trading_engine.core.sync_switches import is_switch_enabled
+            if is_switch_enabled("r01_shared_portfolio_margin", True):
+                if sym in active_trades:
+                    continue
+            else:
+                if any(_seg_key_for(s) == s_key for s in active_trades):
+                    continue
 
             # Segment-level blocked intervals, loss-streak cooldown, 2-loss block & daily stop
             en_hm = t_en.strftime("%H:%M")

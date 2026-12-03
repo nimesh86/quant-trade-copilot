@@ -46,7 +46,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "e04_nifty_bar_eod_squareoff": True,
 
     # 5. Capital, Sizing & Risk Controls
-    "r01_shared_portfolio_margin": False,
+    "r01_shared_portfolio_margin": True,
     "r02_sensex_pass_ui_risk_pct": True,
     "r03_unified_2loss_pause_3loss_stop": True,
     "r04_unified_max_trades_per_day": 0,

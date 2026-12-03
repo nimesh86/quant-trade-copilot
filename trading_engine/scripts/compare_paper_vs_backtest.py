@@ -315,7 +315,7 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
     ptd_mod.REAL_DATA_PRICING_SOURCES.update({"BLACK_SCHOLES_GREEKS", "BLACK_SCHOLES_MODEL", "BLACK_76_MODEL"})
     uat_mod.REAL_DATA_PRICING_SOURCES.update({"BLACK_SCHOLES_GREEKS", "BLACK_SCHOLES_MODEL", "BLACK_76_MODEL"})
 
-    seg_key = "commodity" if symbol == "CRUDEOIL" else "equity"
+    seg_key = d._trade_segment_key({"symbol": symbol})
     eval_df = df[(df["_date"] >= date_from) & (df["_date"] <= date_to)]
     real_ticks = _RealTickHelper(symbol, date_from, date_to)
 

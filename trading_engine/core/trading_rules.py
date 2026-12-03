@@ -426,3 +426,32 @@ def get_market_slippage_per_side(symbol: str, execution_mode: str = "PAPER") -> 
     except Exception:
         return 0.0
     return 1.50 if "SENSEX" in str(symbol or "").upper() else 0.50
+
+
+def get_concurrency_key(symbol: str) -> str:
+    """
+    Shared R-01 concurrency lock key:
+      - When r01_shared_portfolio_margin=True: per-symbol key ('NIFTY', 'SENSEX', 'BANKNIFTY', ...)
+        allowing concurrent NIFTY + SENSEX positions (matching _run_multi_symbol_backtest).
+      - When r01_shared_portfolio_margin=False: legacy segment key ('equity', 'commodity', 'gold').
+    """
+    sym_u = str(symbol or "NIFTY").strip().upper()
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if is_switch_enabled("r01_shared_portfolio_margin", True):
+            if "SENSEX" in sym_u or "BSESEN" in sym_u:
+                return "sensex"
+            if "BANKNIFTY" in sym_u:
+                return "banknifty"
+            if sym_u in ("CRUDEOIL", "CRUDE", "NATURALGAS", "NATGAS"):
+                return "commodity"
+            if sym_u in ("GOLD", "GOLDM", "SILVER", "SILVERM"):
+                return "gold"
+            return "equity"
+    except Exception:
+        pass
+    if sym_u in ("GOLD", "GOLDM", "SILVER", "SILVERM"):
+        return "gold"
+    if sym_u in ("CRUDEOIL", "CRUDE", "NATURALGAS", "NATGAS"):
+        return "commodity"
+    return "equity"

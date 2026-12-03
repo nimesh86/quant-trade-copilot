@@ -422,14 +422,15 @@ class PaperTradeDaemon:
         )
 
     def _trade_segment_key(self, t: Optional[Dict[str, Any]]) -> str:
+        from trading_engine.core.trading_rules import get_concurrency_key
         if self._is_gold_trade(t):
             return "gold"
         if self._is_commodity_trade(t):
             return "commodity"
-        sym = str(t.get("symbol", "")).upper() if t else ""
-        if "SENSEX" in sym or "BSESEN" in sym or (t and t.get("segment") == "BSE Cash & F&O"):
-            return "sensex"
-        return "equity"
+        sym = str(t.get("symbol", "")).upper() if t else "NIFTY"
+        if t and t.get("segment") == "BSE Cash & F&O" and "SENSEX" not in sym:
+            sym = "SENSEX"
+        return get_concurrency_key(sym)
 
     def _load_crude_model(self):
         """Loads the specialized Crude Oil XGBoost macro model if present."""
@@ -2924,7 +2925,9 @@ class PaperTradeDaemon:
                 return
             if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
                 return
-            if hasattr(self, "active_trades") and "equity" in self.active_trades:
+            from trading_engine.core.trading_rules import get_concurrency_key
+            _sx_key = get_concurrency_key("SENSEX")
+            if hasattr(self, "active_trades") and _sx_key in self.active_trades:
                 return
             if self.last_equity_exit_time:
                 cooldown_m = self.strategy_evaluator.SENSEX_CONFIG.get("cooldown_seconds", 600) / 60.0
@@ -3768,7 +3771,7 @@ class PaperTradeDaemon:
         self.active_trade = trade_obj
         if not hasattr(self, "active_trades"):
             self.active_trades = {}
-        self.active_trades["equity"] = trade_obj
+        self.active_trades[self._trade_segment_key(trade_obj)] = trade_obj
 
         try:
             from trading_engine.quant_core.audit_logger import log_trade_evaluation_decision
@@ -3896,7 +3899,7 @@ class PaperTradeDaemon:
         self.active_trade = trade_obj
         if not hasattr(self, "active_trades"):
             self.active_trades = {}
-        self.active_trades["equity"] = trade_obj
+        self.active_trades[self._trade_segment_key(trade_obj)] = trade_obj
         logger.info(
             f"⚡ [PAPER BANKNIFTY OPENED] {contract_sym} ({trade_obj['trend']}) @ ₹{est_prem:.2f} [{plan['pricing_source']}] | "
             f"Lots: {lots} ({units} units) | TGT: ₹{plan['target_opt']} | SL: ₹{plan['sl_opt']}"
