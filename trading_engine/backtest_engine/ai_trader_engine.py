@@ -2612,7 +2612,17 @@ class AITraderBacktestEngine:
                             "trailed": ("Trailing" in str(_tr["exit_reason"])),
                             "tick_replayed": True,
                         })
-                        if _is_win:
+                        try:
+                            from trading_engine.quant_core.costs import CostCalculator
+                            _sx_chg = CostCalculator.calculate_charges(
+                                entry_price=float(_ep), exit_price=float(_xp),
+                                units=20, lots=1, lot_size=20,
+                                symbol="SENSEX", exchange="BSE", is_option=True,
+                            ).total
+                        except Exception:
+                            _sx_chg = 0.0
+                        _sx_net_win = (((_xp - _ep) * 20) - _sx_chg) > 0
+                        if _sx_net_win:
                             consec_losses = 0
                         else:
                             consec_losses += 1

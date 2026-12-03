@@ -220,7 +220,7 @@ def run_backtest_case(symbol: str, date_from: str, date_to: str, capital: float)
                 "entry_time": t.get("entryTime") or str(t.get("entry_time", ""))[-8:],
                 "exit_time": t.get("exitTime") or str(t.get("exit_time", ""))[-8:],
                 "contract": t.get("contract") or t.get("contract_symbol", ""),
-                "exit_reason": t.get("reason") or t.get("exit_reason", ""),
+                "exit_reason": t.get("exitReason") or t.get("exit_reason") or t.get("reason", ""),
                 "entry_price": float(t.get("entry_price", t.get("entryRate", 0.0)) or 0.0),
                 "exit_price": float(t.get("exit_price", t.get("exitRate", 0.0)) or 0.0),
                 "target": float(t.get("target", 0.0) or 0.0),
@@ -291,6 +291,8 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
     d.active_trades = {}
     d._active_trade = None
     d.bar_history = {}
+    d.broker_adapters = {}
+    d.broker_adapter = None
     d.save_state = lambda: None
     d._record_to_db = lambda rec: None
     d.is_market_open = lambda seg="NSE Cash": True
@@ -305,8 +307,14 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
         df = feeder.load_spot_candles("NIFTY", warmup_start, date_to)
         ts_col = "timestamp"
     elif symbol == "SENSEX":
-        df = AITraderBacktestEngine.load_sensex_candles(date_from, date_to, warmup_days=7)
-        ts_col = "dt" if "dt" in df.columns else "datetime"
+        feeder = BacktestFeeder()
+        warmup_start = (pd.to_datetime(date_from) - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+        df = feeder.load_spot_candles("SENSEX", warmup_start, date_to)
+        if df.empty or len(df) < 30:
+            df = AITraderBacktestEngine.load_sensex_candles(date_from, date_to, warmup_days=7)
+            ts_col = "dt" if "dt" in df.columns else "datetime"
+        else:
+            ts_col = "timestamp"
     elif symbol == "CRUDEOIL":
         df = AITraderBacktestEngine.load_crude_candles(date_from, date_to, warmup_days=4)
         ts_col = "dt" if "dt" in df.columns else "datetime"
