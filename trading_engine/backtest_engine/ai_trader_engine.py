@@ -1776,6 +1776,90 @@ class AITraderBacktestEngine:
             if active_trade is not None:
                 is_long = active_trade["direction"] == "CALL"
                 entry_u = active_trade["entry_u"]
+
+                if active_trade.get("is_option_mode"):
+                    delta = float(cfg.get("delta", 0.55))
+                    entry_opt = float(active_trade["entry_price"])
+                    exit_triggered = False
+                    exit_price_opt = entry_opt
+                    exit_reason = ""
+                    spot_seq = (o_px, l_px, h_px, c_px) if is_long else (o_px, h_px, l_px, c_px)
+                    for spx in spot_seq:
+                        du = (spx - entry_u) if is_long else (entry_u - spx)
+                        opt_px = max(0.05, round(entry_opt + du * delta, 2))
+                        er, _ = evaluator.evaluate_commodity_option_tick(active_trade, opt_px, cfg)
+                        if er:
+                            exit_triggered = True
+                            exit_price_opt = float(active_trade["sl"]) if "SL" in er else float(active_trade["target"])
+                            exit_reason = er
+                            break
+                    if not exit_triggered and evaluator.is_gold_squareoff_time(dt_py):
+                        du = (c_px - entry_u) if is_long else (entry_u - c_px)
+                        exit_triggered = True
+                        exit_price_opt = max(0.05, round(entry_opt + du * delta, 2))
+                        exit_reason = "23:25 EOD Square-Off"
+                    if exit_triggered:
+                        pts = round(exit_price_opt - entry_opt, 2)
+                        lot_sz = int(active_trade.get("lot_size", cfg["lot_size"]))
+                        lots = active_trade["lots"]
+                        gross = round(pts * lot_sz * lots, 2)
+                        charges = round(lots * float(cfg["brokerage_per_lot"]), 2)
+                        net = round(gross - charges, 2)
+                        cur_bal = round(cur_bal + net, 2)
+
+                        consecutive_losses, day_paused_until, day_stopped = cls._advance_loss_safeguard(
+                            net, dt_py, consecutive_losses,
+                            risk_rules["max_consec"], risk_rules["cooldown_mins"], risk_rules["pause_mins"],
+                            loss_streak_stop=risk_rules["loss_streak_stop"],
+                        )
+
+                        if in_eval_range:
+                            tr_idx = len(trades) + 1
+                            is_call = is_long
+                            roi = (net / (entry_opt * lot_sz * lots) * 100.0) if (entry_opt * lot_sz * lots) > 0 else 0.0
+                            rec = TradeRecord(
+                                id=f"GD_{tr_idx:04d}",
+                                date=d_str,
+                                day=active_trade["day"],
+                                symbol=active_trade["contract"],
+                                direction="BUY_CE" if is_call else "BUY_PE",
+                                option_type="CE" if is_call else "PE",
+                                strike=active_trade["strike"],
+                                entry_time=f"{d_str} {active_trade['entry_time']}",
+                                exit_time=f"{d_str} {dt_py.strftime('%H:%M:%S')}",
+                                entry_price=round(entry_opt, 2),
+                                exit_price=round(exit_price_opt, 2),
+                                points=round(pts, 2),
+                                lots=lots,
+                                units=lots * lot_sz,
+                                gross_pnl=gross,
+                                charges=charges,
+                                net_pnl=net,
+                                roi_pct=round(roi, 2),
+                                exit_reason=exit_reason,
+                                result="WIN" if net > 0 else "LOSS",
+                                ml_prob=active_trade["prob"],
+                                metadata={
+                                    "target": round(float(active_trade["target"]), 2),
+                                    "stop_loss": round(float(active_trade["sl"]), 2),
+                                    "strategy_name": active_trade["setup"],
+                                    "contract": active_trade["contract"],
+                                    "segment": "MCX Bullion"
+                                }
+                            )
+                            trades.append(rec)
+                            equity_curve.append({
+                                "time": f"{d_str} {dt_py.strftime('%H:%M')}",
+                                "balance": cur_bal,
+                                "pnl": net,
+                                "trade_id": rec.id
+                            })
+
+                        last_exit_dt = dt_py
+                        day_trades_cnt += 1
+                        active_trade = None
+                    continue
+
                 target_pts = float(cfg["tgt_u"])
                 sl_pts = float(cfg["sl_u"])
                 trail_trig = float(cfg["trail_trig_u"])
@@ -1937,7 +2021,50 @@ class AITraderBacktestEngine:
             is_call = signal_dir == "CALL"
 
             from trading_engine.core.sync_switches import load_sync_switches
-            _en_dt = (dt_py + timedelta(minutes=1)) if load_sync_switches().get("d04_entry_on_bar_close", True) else dt_py
+            _sw = load_sync_switches()
+            _en_dt = (dt_py + timedelta(minutes=1)) if _sw.get("d04_entry_on_bar_close", True) else dt_py
+            if _sw.get("p04_gold_options_mode", True):
+                _g_plan = evaluator.build_gold_entry_plan(
+                    spot_price=c_px,
+                    direction=signal_dir,
+                    now=_en_dt,
+                    capital=cur_bal,
+                    available_capital=cur_bal,
+                    risk_pct=cfg["risk_pct"] * 100.0,
+                    require_real_data=False,
+                    use_live_bus=False,
+                )
+                if not _g_plan.get("allowed"):
+                    continue
+                if sizing_mode == "fixed_1":
+                    _g_lots = 1
+                    _g_units = int(_g_plan["lot_size"])
+                else:
+                    _g_lots = int(_g_plan["lots"])
+                    _g_units = int(_g_plan["units"])
+                day_trades_cnt += 1
+                active_trade = {
+                    "date": d_str,
+                    "day": _en_dt.strftime("%A"),
+                    "entry_time": _en_dt.strftime("%H:%M:%S"),
+                    "direction": signal_dir,
+                    "is_option_mode": True,
+                    "contract": _g_plan["contract_symbol"],
+                    "strike": _g_plan["strike"],
+                    "setup": setup_name,
+                    "prob": prob_val,
+                    "entry_u": c_px,
+                    "entry_price": float(_g_plan["est_prem"]),
+                    "target": float(_g_plan["target_opt"]),
+                    "sl": float(_g_plan["sl_opt"]),
+                    "peak_price": float(_g_plan["est_prem"]),
+                    "lots": _g_lots,
+                    "units": _g_units,
+                    "lot_size": int(_g_plan["lot_size"]),
+                    "trail_active": False,
+                }
+                continue
+
             active_trade = {
                 "date": d_str,
                 "day": _en_dt.strftime("%A"),
