@@ -937,7 +937,17 @@ class AITraderBacktestEngine:
                         at["exit_reason"] = exit_reason
                         at["result"] = "WIN" if is_win else "LOSS"
                         at["pnl"] = round((exit_px - at["option_premium"]) * at["quantity"], 2)
-                        sim_equity = round(sim_equity + at["pnl"], 2)
+                        try:
+                            from trading_engine.quant_core.costs import CostCalculator
+                            _q_sim = int(at.get("quantity", 65) or 65)
+                            _chg_sim = CostCalculator.calculate_charges(
+                                entry_price=float(at["option_premium"]), exit_price=float(exit_px),
+                                units=_q_sim, lots=max(1, _q_sim // 65), lot_size=65,
+                                symbol="NIFTY", exchange="NSE", is_option=True,
+                            ).total
+                        except Exception:
+                            _chg_sim = 0.0
+                        sim_equity = round(sim_equity + at["pnl"] - _chg_sim, 2)
                         trades_list.append(at)
 
                         if is_win:
@@ -1185,6 +1195,19 @@ class AITraderBacktestEngine:
                             "atr": atr,
                             "tick_replayed": True,
                         })
+                        try:
+                            from trading_engine.quant_core.costs import CostCalculator
+                            _tr_lots = max(1, int(_plan.get("lots", 1)) if load_sync_switches().get("p01_smart_strike_in_backtest", True) and _plan.get("allowed") else 1)
+                            _tr_units = _tr_lots * 65
+                            _tr_chg = CostCalculator.calculate_charges(
+                                entry_price=float(_ep), exit_price=float(_xp),
+                                units=_tr_units, lots=_tr_lots, lot_size=65,
+                                symbol="NIFTY", exchange="NSE", is_option=True,
+                            ).total
+                        except Exception:
+                            _tr_chg = 0.0
+                            _tr_units = 65
+                        sim_equity = round(sim_equity + ((_xp - _ep) * _tr_units) - _tr_chg, 2)
                         if _use_r03:
                             consec_losses, blocked_until_dt, day_stopped = cls._advance_loss_safeguard(
                                 (_xp - _ep) * 65.0, _ex_dt, consec_losses,
