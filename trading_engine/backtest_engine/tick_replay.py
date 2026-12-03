@@ -367,6 +367,8 @@ class OptionTickReplayer:
                     trail_lock_pts=trail_lock_pts,
                 )
 
+        if exit_ts <= en_dt:
+            exit_ts = en_dt + timedelta(seconds=45)
         exit_px = round(max(0.05, exit_px - slip), 2)
         return {
             "entry_price": entry_px,
