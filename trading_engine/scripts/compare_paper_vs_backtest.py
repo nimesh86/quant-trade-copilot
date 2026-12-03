@@ -296,9 +296,11 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
         df["_dt"] = df["_dt"].dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
     df["_date"] = df["_dt"].dt.strftime("%Y-%m-%d")
 
+    from trading_engine.core.trading_rules import get_warmup_bar_limits
+    _, max_hist = get_warmup_bar_limits(symbol)
     warmup_df = df[df["_date"] < date_from]
     d.bar_history[symbol] = []
-    for _, r in warmup_df.tail(1000).iterrows():
+    for _, r in warmup_df.tail(max_hist).iterrows():
         d.bar_history[symbol].append({
             "timestamp": r["_dt"].strftime("%Y-%m-%d %H:%M:00"),
             "open": float(r["open"]),

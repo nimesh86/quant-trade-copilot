@@ -944,9 +944,11 @@ class LiveTradeDaemon:
                 """, (f"{today_str} 09:15:00+05:30",))
                 rows = cur.fetchall()
 
-            # 2.5 Ensure we have at least 300 bars by backfilling from recent historical minute_candles
-            if len(rows) < 300:
-                needed = 300 - len(rows)
+            # 2.5 Ensure we have warmup bars aligned with Backtest (D-01)
+            from trading_engine.core.trading_rules import get_warmup_bar_limits
+            _nifty_boot, _ = get_warmup_bar_limits("NIFTY")
+            if len(rows) < _nifty_boot:
+                needed = _nifty_boot - len(rows)
                 try:
                     if rows:
                         first_ts = rows[0][0]
@@ -1028,7 +1030,9 @@ class LiveTradeDaemon:
         try:
             sensex_csv = DATA_DIR / "historical" / "SENSEX_1min_3years.csv"
             if sensex_csv.exists() and len(self.bar_history.get("SENSEX", [])) < 50:
-                df_s = pd.read_csv(sensex_csv).tail(500)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _sensex_boot, _ = get_warmup_bar_limits("SENSEX")
+                df_s = pd.read_csv(sensex_csv).tail(_sensex_boot)
                 self.bar_history["SENSEX"] = []
                 for _, row in df_s.iterrows():
                     self.bar_history["SENSEX"].append({
@@ -1048,7 +1052,9 @@ class LiveTradeDaemon:
         try:
             crude_csv = DATA_DIR / "historical" / "CRUDEOIL_1min_3years.csv"
             if crude_csv.exists() and len(self.bar_history.get("CRUDEOIL", [])) < 50:
-                df_c = pd.read_csv(crude_csv).tail(300)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _crude_boot, _ = get_warmup_bar_limits("CRUDEOIL")
+                df_c = pd.read_csv(crude_csv).tail(_crude_boot)
                 self.bar_history["CRUDEOIL"] = []
                 for _, row in df_c.iterrows():
                     self.bar_history["CRUDEOIL"].append({
@@ -1068,7 +1074,9 @@ class LiveTradeDaemon:
         try:
             gold_csv = DATA_DIR / "historical" / "GOLD_1min_3years.csv"
             if gold_csv.exists() and len(self.bar_history.get("GOLD", [])) < 50:
-                df_g = pd.read_csv(gold_csv).tail(500)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _gold_boot, _ = get_warmup_bar_limits("GOLD")
+                df_g = pd.read_csv(gold_csv).tail(_gold_boot)
                 self.bar_history["GOLD"] = []
                 for _, row in df_g.iterrows():
                     self.bar_history["GOLD"].append({
@@ -1800,7 +1808,9 @@ class LiveTradeDaemon:
             if self.bar_history[symbol] and self.bar_history[symbol][-1].get("timestamp") == bar.get("timestamp"):
                 return
             self.bar_history[symbol].append(bar)
-            while len(self.bar_history[symbol]) > 300:
+            from trading_engine.core.trading_rules import get_warmup_bar_limits
+            _, _max_hist = get_warmup_bar_limits(symbol)
+            while len(self.bar_history[symbol]) > _max_hist:
                 self.bar_history[symbol].pop(0)
 
         # Operational visibility log

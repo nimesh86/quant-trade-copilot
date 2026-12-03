@@ -19,7 +19,7 @@ SWITCHES_JSON_PATH = PROJECT_ROOT / "config" / "sync_switches.json"
 
 DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     # 1. Data & Bar Construction
-    "d01_continuous_warmup": False,
+    "d01_continuous_warmup": True,
     "d02_market_structure_lookback_bars": 350,
     "d03_normalize_delta_volume": False,
     "d04_evaluate_gap_bars": False,

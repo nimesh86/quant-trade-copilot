@@ -1,0 +1,262 @@
+"""
+Shared Trading Rules, Instrument Specs & Risk Safeguard Logic
+=============================================================
+Single source of truth shared across Live Trading, Paper Trading, and Backtest.
+Any change to defaults, instrument specs, AppConfig, or segment_configs here
+automatically applies to all three execution engines.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+PAPER_STATE_PATH = PROJECT_ROOT / "data" / "paper_trade_state.json"
+LEGACY_PAPER_STATE_PATH = PROJECT_ROOT / "trading_engine" / "data" / "paper_trading_state.json"
+LIVE_STATE_PATH = PROJECT_ROOT / "data" / "live_trading_state.json"
+LEGACY_LIVE_STATE_PATH = PROJECT_ROOT / "trading_engine" / "data" / "live_trading_state.json"
+
+# Shared defaults (used when not overridden by AppConfig / daemon state / UI params)
+DEFAULT_RISK_PCT: float = 7.0
+DEFAULT_SL_PCT: float = 0.30
+DEFAULT_TGT_PCT: float = 0.50
+DEFAULT_LOSS_COOLDOWN_MINS: int = 15
+DEFAULT_LOSS_STREAK_PAUSE: int = 2
+DEFAULT_LOSS_STREAK_STOP: int = 3
+
+DEFAULT_SEGMENT_RULES: Dict[str, Dict[str, Any]] = {
+    "index": {
+        "pause_hours": 2.0,
+        "loss_streak_pause": 2,
+        "loss_streak_stop": 3,
+        "max_trades_per_day": 0,
+        "dynamic_trade_limit": True,
+        "blocked_time_slots": [["09:15", "10:05"]],
+    },
+    "mcx": {
+        "pause_hours": 2.5,
+        "loss_streak_pause": 2,
+        "loss_streak_stop": 3,
+        "max_trades_per_day": 0,
+        "dynamic_trade_limit": True,
+        "blocked_time_slots": [["09:15", "10:05"]],
+    },
+    "gold": {
+        "pause_hours": 2.0,
+        "loss_streak_pause": 2,
+        "loss_streak_stop": 3,
+        "max_trades_per_day": 0,
+        "dynamic_trade_limit": True,
+        "blocked_time_slots": [],
+    },
+}
+
+# Shared instrument specifications (exchange lot sizes & order freeze caps)
+INSTRUMENT_SPECS: Dict[str, Dict[str, Any]] = {
+    "NIFTY": {"lot_size": 65, "max_lots": 450, "segment": "index"},
+    "BANKNIFTY": {"lot_size": 15, "max_lots": 300, "segment": "index"},
+    "SENSEX": {"lot_size": 20, "max_lots": 750, "segment": "index"},
+    "CRUDEOIL": {"lot_size": 100, "max_lots": 100, "segment": "mcx"},
+    "GOLD": {"lot_size": 10, "max_lots": 100, "segment": "gold"},
+    "NATURALGAS": {"lot_size": 1250, "max_lots": 100, "segment": "mcx"},
+}
+
+
+def get_instrument_spec(symbol: str) -> Dict[str, Any]:
+    sym = str(symbol or "NIFTY").strip().upper()
+    return dict(INSTRUMENT_SPECS.get(sym, {"lot_size": 1, "max_lots": 100, "segment": "index"}))
+
+
+def get_lot_size(symbol: str) -> int:
+    return int(get_instrument_spec(symbol)["lot_size"])
+
+
+def get_max_lots(symbol: str) -> int:
+    return int(get_instrument_spec(symbol)["max_lots"])
+
+
+def get_segment_key(symbol: str) -> str:
+    return str(get_instrument_spec(symbol)["segment"])
+
+
+def parse_blocked_intervals(raw_blocked: Any) -> List[Tuple[str, str]]:
+    """Parse blocked time slots from list-of-pairs or 'HH:MM-HH:MM' strings."""
+    intervals: List[Tuple[str, str]] = []
+    if not raw_blocked or not isinstance(raw_blocked, list):
+        return intervals
+    for item in raw_blocked:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            s_t = str(item[0]).strip()[:5]
+            e_t = str(item[1]).strip()[:5]
+            if len(s_t) == 5 and len(e_t) == 5 and s_t < e_t:
+                intervals.append((s_t, e_t))
+        elif isinstance(item, str) and "-" in item:
+            parts = item.split("-", 1)
+            s_t = parts[0].strip()[:5]
+            e_t = parts[1].strip()[:5]
+            if len(s_t) == 5 and len(e_t) == 5 and s_t < e_t:
+                intervals.append((s_t, e_t))
+    return intervals
+
+
+def is_time_in_blocked_intervals(dt_or_hm: Any, blocked_intervals: List[Tuple[str, str]]) -> bool:
+    """Return True if a datetime or 'HH:MM' string falls inside any [start, end) interval."""
+    if not blocked_intervals:
+        return False
+    hm = dt_or_hm.strftime("%H:%M") if hasattr(dt_or_hm, "strftime") else str(dt_or_hm).strip()[:5]
+    return any(start_t <= hm < end_t for start_t, end_t in blocked_intervals)
+
+
+def _read_segment_cfg_from_state(segment_key: str) -> Dict[str, Any]:
+    """Read segment_configs[segment_key] from saved daemon state (Paper first, then Live)."""
+    for path in (PAPER_STATE_PATH, LEGACY_PAPER_STATE_PATH, LIVE_STATE_PATH, LEGACY_LIVE_STATE_PATH):
+        try:
+            if path.exists():
+                with open(path, "r") as f:
+                    st = json.load(f)
+                seg_cfg = (st.get("config", {}) or {}).get("segment_configs", {}).get(segment_key)
+                if isinstance(seg_cfg, dict):
+                    return seg_cfg
+        except Exception:
+            continue
+    return {}
+
+
+def load_shared_segment_rules(
+    segment_key: str = "index",
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Load unified Risk Control & Segment Rules from AppConfig + daemon state + optional overrides.
+    Used by Backtest, Paper, and Live so any config change propagates to all three.
+    """
+    seg_key = str(segment_key or "index").strip().lower()
+    seg_defaults = DEFAULT_SEGMENT_RULES.get(seg_key, DEFAULT_SEGMENT_RULES["index"])
+    params = overrides or {}
+
+    risk_pct = DEFAULT_RISK_PCT
+    loss_streak_pause = int(seg_defaults["loss_streak_pause"])
+    loss_streak_stop = int(seg_defaults["loss_streak_stop"])
+    cooldown_mins = DEFAULT_LOSS_COOLDOWN_MINS
+    pause_hours = float(seg_defaults["pause_hours"])
+    max_trades_per_day = int(seg_defaults["max_trades_per_day"])
+    dynamic_trade_limit = bool(seg_defaults["dynamic_trade_limit"])
+    cfg_blocked = parse_blocked_intervals(seg_defaults["blocked_time_slots"])
+
+    # 1. Global Risk Control from AppConfig
+    try:
+        from trading_engine.core.app_config import app_config_manager
+
+        app_cfg = app_config_manager.get_config()
+        p_cfg = getattr(app_cfg, "paper", None)
+        if p_cfg is not None:
+            risk_pct = float(getattr(p_cfg, "risk_per_trade_pct", risk_pct) or risk_pct)
+            loss_streak_pause = int(
+                getattr(p_cfg, "consecutive_losses_for_cooldown", loss_streak_pause) or loss_streak_pause
+            )
+            cooldown_mins = int(getattr(p_cfg, "loss_cooldown_mins", cooldown_mins) or cooldown_mins)
+    except Exception:
+        pass
+
+    # 2. Segment Rules from saved daemon state
+    seg_cfg = _read_segment_cfg_from_state(seg_key)
+    if seg_cfg:
+        if seg_cfg.get("pause_hours") is not None:
+            pause_hours = float(seg_cfg["pause_hours"])
+        if seg_cfg.get("loss_streak_pause") is not None:
+            loss_streak_pause = int(seg_cfg["loss_streak_pause"])
+        if seg_cfg.get("loss_streak_stop") is not None:
+            loss_streak_stop = int(seg_cfg["loss_streak_stop"])
+        if seg_cfg.get("max_trades_per_day") is not None:
+            max_trades_per_day = int(seg_cfg["max_trades_per_day"])
+        if seg_cfg.get("dynamic_trade_limit") is not None:
+            dynamic_trade_limit = bool(seg_cfg["dynamic_trade_limit"])
+        if "blocked_time_slots" in seg_cfg:
+            cfg_blocked = parse_blocked_intervals(seg_cfg.get("blocked_time_slots") or [])
+
+    # Ensure stop threshold is strictly greater than pause threshold unless explicitly set higher
+    loss_streak_stop = max(loss_streak_pause + 1, loss_streak_stop)
+
+    # 3. Request / toolbar overrides
+    if params.get("riskPerTradePct") is not None:
+        risk_pct = float(params["riskPerTradePct"])
+    if params.get("maxConsecutiveLosses") is not None:
+        loss_streak_pause = int(params["maxConsecutiveLosses"])
+        loss_streak_stop = max(loss_streak_pause + 1, loss_streak_stop)
+    if params.get("lossStreakStop") is not None:
+        loss_streak_stop = int(params["lossStreakStop"])
+    if params.get("cooldownMinutes") is not None:
+        cooldown_mins = int(params["cooldownMinutes"])
+    if params.get("pauseHours") is not None:
+        pause_hours = float(params["pauseHours"])
+
+    toolbar_blocked = parse_blocked_intervals(
+        params.get("blockedTimeSlots") or params.get("blocked_time_slots") or []
+    )
+    merged_blocked = list(dict.fromkeys(toolbar_blocked + cfg_blocked))
+
+    return {
+        "segment": seg_key,
+        "risk_pct": risk_pct,
+        "risk_frac": max(0.005, min(0.25, risk_pct / 100.0)),
+        "max_consec": max(1, loss_streak_pause),
+        "loss_streak_pause": max(1, loss_streak_pause),
+        "loss_streak_stop": max(2, loss_streak_stop),
+        "cooldown_mins": max(0, cooldown_mins),
+        "pause_hours": max(0.0, pause_hours),
+        "pause_mins": max(0.0, pause_hours * 60.0),
+        "max_trades_per_day": max(0, max_trades_per_day),
+        "dynamic_trade_limit": dynamic_trade_limit,
+        "blocked_intervals": merged_blocked,
+        "blocked_time_slots": [[s, e] for s, e in merged_blocked],
+    }
+
+
+def advance_loss_safeguard_state(
+    net_pnl: float,
+    ex_dt: datetime,
+    consec_losses: int,
+    max_consec: int,
+    cooldown_mins: int,
+    pause_mins: float,
+    loss_streak_stop: Optional[int] = None,
+) -> Tuple[int, Optional[datetime], bool]:
+    """
+    Shared loss-streak safeguard transition used by Backtest (and mirrors Live/Paper):
+    - Win resets streak to 0.
+    - Streak >= loss_streak_stop (default max_consec + 1) -> stop trading for the day.
+    - Streak >= max_consec -> enter pause_mins blocking period.
+    - Otherwise -> apply cooldown_mins after a single loss.
+    """
+    if net_pnl > 0:
+        return 0, None, False
+    consec_losses += 1
+    stop_at = int(loss_streak_stop) if loss_streak_stop is not None else (max_consec + 1)
+    if consec_losses >= stop_at:
+        return consec_losses, None, True
+    if consec_losses >= max_consec:
+        return consec_losses, ex_dt + timedelta(minutes=pause_mins), False
+    if cooldown_mins > 0:
+        return consec_losses, ex_dt + timedelta(minutes=cooldown_mins), False
+    return consec_losses, None, False
+
+
+def get_warmup_bar_limits(symbol: str = "NIFTY") -> Tuple[int, int]:
+    """
+    Shared warmup & bar_history retention limits (D-01) across Paper, Live, and Backtest.
+    Returns (bootstrap_bars, max_bar_history):
+      - When d01_continuous_warmup=True: (2500, 3000) to match Backtest's 4-7 continuous warmup days.
+      - When d01_continuous_warmup=False: (300/500, 1000) legacy daemon limits.
+    """
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if is_switch_enabled("d01_continuous_warmup", True):
+            return 2500, 3000
+    except Exception:
+        pass
+    sym_u = str(symbol or "NIFTY").strip().upper()
+    legacy_boot = 500 if sym_u in ("CRUDEOIL", "GOLD", "SENSEX") else 300
+    return legacy_boot, 1000

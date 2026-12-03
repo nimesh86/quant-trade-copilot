@@ -1111,9 +1111,11 @@ class PaperTradeDaemon:
             """, (f"{today_str} 09:15:00+05:30",))
             rows = cur.fetchall()
 
-            # Fallback & Backfill: ensure we have at least 300 bars by backfilling from recent historical minute_candles
-            if len(rows) < 300:
-                needed = 300 - len(rows)
+            # Fallback & Backfill: ensure we have warmup bars aligned with Backtest (D-01)
+            from trading_engine.core.trading_rules import get_warmup_bar_limits
+            _nifty_boot, _ = get_warmup_bar_limits("NIFTY")
+            if len(rows) < _nifty_boot:
+                needed = _nifty_boot - len(rows)
                 try:
                     if rows:
                         first_ts = rows[0][0]
@@ -1196,7 +1198,9 @@ class PaperTradeDaemon:
         try:
             crude_csv = DATA_DIR / "historical" / "CRUDEOIL_1min_3years.csv"
             if crude_csv.exists() and not self.bar_history.get("CRUDEOIL"):
-                df_c = pd.read_csv(crude_csv).tail(500)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _crude_boot, _ = get_warmup_bar_limits("CRUDEOIL")
+                df_c = pd.read_csv(crude_csv).tail(_crude_boot)
                 self.bar_history["CRUDEOIL"] = []
                 for _, row in df_c.iterrows():
                     self.bar_history["CRUDEOIL"].append({
@@ -1216,7 +1220,9 @@ class PaperTradeDaemon:
         try:
             gold_csv = DATA_DIR / "historical" / "GOLD_1min_3years.csv"
             if gold_csv.exists() and not self.bar_history.get("GOLD"):
-                df_g = pd.read_csv(gold_csv).tail(500)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _gold_boot, _ = get_warmup_bar_limits("GOLD")
+                df_g = pd.read_csv(gold_csv).tail(_gold_boot)
                 self.bar_history["GOLD"] = []
                 for _, row in df_g.iterrows():
                     self.bar_history["GOLD"].append({
@@ -1236,7 +1242,9 @@ class PaperTradeDaemon:
         try:
             sensex_csv = DATA_DIR / "historical" / "SENSEX_1min_3years.csv"
             if sensex_csv.exists() and not self.bar_history.get("SENSEX"):
-                df_s = pd.read_csv(sensex_csv).tail(500)
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _sensex_boot, _ = get_warmup_bar_limits("SENSEX")
+                df_s = pd.read_csv(sensex_csv).tail(_sensex_boot)
                 self.bar_history["SENSEX"] = []
                 for _, row in df_s.iterrows():
                     self.bar_history["SENSEX"].append({
@@ -1259,8 +1267,10 @@ class PaperTradeDaemon:
             today_str = datetime.now().strftime("%Y-%m-%d")
             bn_df = feeder.load_spot_candles("BANKNIFTY", (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d"), today_str)
             if not bn_df.empty:
+                from trading_engine.core.trading_rules import get_warmup_bar_limits
+                _bn_boot, _ = get_warmup_bar_limits("BANKNIFTY")
                 self.bar_history["BANKNIFTY"] = []
-                for _, row in bn_df.tail(300).iterrows():
+                for _, row in bn_df.tail(_bn_boot).iterrows():
                     self.bar_history["BANKNIFTY"].append({
                         "timestamp": str(row.get("timestamp") or row.get("time")),
                         "open": float(row["open"]),
@@ -2758,7 +2768,9 @@ class PaperTradeDaemon:
                 for fb in gap_bars:
                     if not self.bar_history[symbol] or self.bar_history[symbol][-1].get("timestamp") != fb.get("timestamp"):
                         self.bar_history[symbol].append(fb)
-            while len(self.bar_history[symbol]) > 1000:
+            from trading_engine.core.trading_rules import get_warmup_bar_limits
+            _, _max_hist = get_warmup_bar_limits(symbol)
+            while len(self.bar_history[symbol]) > _max_hist:
                 self.bar_history[symbol].pop(0)
 
         # Log candle close for operational visibility
