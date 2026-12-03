@@ -260,3 +260,73 @@ def get_warmup_bar_limits(symbol: str = "NIFTY") -> Tuple[int, int]:
     sym_u = str(symbol or "NIFTY").strip().upper()
     legacy_boot = 500 if sym_u in ("CRUDEOIL", "GOLD", "SENSEX") else 300
     return legacy_boot, 1000
+
+
+def compute_delta_bar_volume(
+    raw_cum_vol: int,
+    prev_cum_vol: Optional[int],
+    same_session: bool = True,
+) -> Tuple[int, int]:
+    """
+    Shared per-minute delta-volume normalizer (D-03) across Paper, Live, and Backtest.
+    Converts cumulative broker day-volume into per-minute delta volume when
+    d03_normalize_delta_volume=True. Returns (bar_volume, new_cum_vol).
+    """
+    vol = max(0, int(raw_cum_vol or 0))
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if not is_switch_enabled("d03_normalize_delta_volume", True):
+            return vol, vol
+    except Exception:
+        pass
+    if prev_cum_vol is None or not same_session or vol < int(prev_cum_vol):
+        return vol, vol
+    return max(0, vol - int(prev_cum_vol)), vol
+
+
+def normalize_cumulative_bar_volumes(bars: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+    """
+    Converts monotonic cumulative day-volume series (e.g. tick_data max(volume) rollups)
+    into per-minute delta volumes when d03_normalize_delta_volume=True.
+    Returns (normalized_bars, last_raw_cum_volume).
+    """
+    if not bars:
+        return bars, None
+    last_raw_vol = max(0, int(bars[-1].get("volume", 0) or 0))
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        if not is_switch_enabled("d03_normalize_delta_volume", True):
+            return bars, last_raw_vol
+    except Exception:
+        pass
+
+    # Group by date and check if volumes are monotonically non-decreasing (cumulative)
+    prev_date: Optional[str] = None
+    prev_raw: Optional[int] = None
+    # Detect if any session has >=3 bars and strictly/monotonically increasing volume
+    vols = [max(0, int(b.get("volume", 0) or 0)) for b in bars]
+    if len(vols) < 2 or max(vols) == 0:
+        return bars, last_raw_vol
+
+    non_decreasing = sum(
+        1 for i in range(1, len(bars))
+        if str(bars[i].get("timestamp", ""))[:10] == str(bars[i - 1].get("timestamp", ""))[:10]
+        and vols[i] >= vols[i - 1]
+    )
+    same_day_pairs = sum(
+        1 for i in range(1, len(bars))
+        if str(bars[i].get("timestamp", ""))[:10] == str(bars[i - 1].get("timestamp", ""))[:10]
+    )
+    if same_day_pairs == 0 or (non_decreasing / same_day_pairs) < 0.90:
+        return bars, last_raw_vol
+
+    for i, b in enumerate(bars):
+        d_str = str(b.get("timestamp", ""))[:10]
+        raw_v = vols[i]
+        if prev_date != d_str or prev_raw is None or raw_v < prev_raw:
+            b["volume"] = 0 if (i == 0 and raw_v > 0 and len(bars) > 1) else raw_v
+        else:
+            b["volume"] = max(0, raw_v - prev_raw)
+        prev_date = d_str
+        prev_raw = raw_v
+    return bars, last_raw_vol

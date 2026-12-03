@@ -1152,6 +1152,12 @@ class PaperTradeDaemon:
                         "volume": int(r[5] or 0),
                         "symbol": "NIFTY"
                     })
+                from trading_engine.core.trading_rules import normalize_cumulative_bar_volumes
+                self.bar_history["NIFTY"], _last_v = normalize_cumulative_bar_volumes(self.bar_history["NIFTY"])
+                if not hasattr(self, "_last_cum_volume"):
+                    self._last_cum_volume = {}
+                if _last_v is not None:
+                    self._last_cum_volume["NIFTY"] = _last_v
                 logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['NIFTY'])} 1-min NIFTY bars from TimescaleDB.")
 
             # Also bootstrap recent CRUDEOIL bars from TimescaleDB live ticks (last 24h)
@@ -1186,6 +1192,12 @@ class PaperTradeDaemon:
                             "volume": int(r[5] or 0),
                             "symbol": "CRUDEOIL"
                         })
+                    from trading_engine.core.trading_rules import normalize_cumulative_bar_volumes
+                    self.bar_history["CRUDEOIL"], _last_cv = normalize_cumulative_bar_volumes(self.bar_history["CRUDEOIL"])
+                    if not hasattr(self, "_last_cum_volume"):
+                        self._last_cum_volume = {}
+                    if _last_cv is not None:
+                        self._last_cum_volume["CRUDEOIL"] = _last_cv
                     logger.info(f"PaperTradeDaemon: Bootstrapped {len(self.bar_history['CRUDEOIL'])} live 1-min CRUDEOIL bars from TimescaleDB.")
             except Exception as ce:
                 logger.debug(f"PaperTradeDaemon: CRUDE DB bar bootstrap skipped: {ce}")
@@ -2546,6 +2558,8 @@ class PaperTradeDaemon:
         gap_bars: List[Dict[str, Any]] = []
 
         with self._bar_lock:
+            if not hasattr(self, "_last_cum_volume"):
+                self._last_cum_volume = {}
             current_bar = self.forming_bars.get(symbol)
             if not current_bar:
                 self.forming_bars[symbol] = {
@@ -2557,6 +2571,12 @@ class PaperTradeDaemon:
                 # Finalize previous 1-minute candle and immediately advance forming_bars inside the lock
                 # to prevent concurrent tick threads from double-closing the same candle.
                 closed_bar = current_bar.copy()
+                from trading_engine.core.trading_rules import compute_delta_bar_volume
+                prev_cum = self._last_cum_volume.get(symbol)
+                same_sess = str(closed_bar["timestamp"])[:10] == minute_key[:10]
+                delta_v, new_cum = compute_delta_bar_volume(closed_bar.get("volume", 0), prev_cum, same_session=same_sess)
+                closed_bar["volume"] = delta_v
+                self._last_cum_volume[symbol] = new_cum
                 self.forming_bars[symbol] = {
                     "timestamp": minute_key,
                     "open": ltp, "high": ltp, "low": ltp, "close": ltp,
