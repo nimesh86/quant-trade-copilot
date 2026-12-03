@@ -170,6 +170,34 @@ class _RealTickHelper:
                 ticks.append((ts, float(px)))
         except Exception:
             ticks = []
+        if not ticks:
+            try:
+                cur_d = datetime.strptime(self.date_from[:10], "%Y-%m-%d")
+                end_d = datetime.strptime(self.date_to[:10], "%Y-%m-%d")
+                while cur_d <= end_d:
+                    d_str = cur_d.strftime("%Y-%m-%d")
+                    res = cdm.fetch_contract_candles(contract, target_date=d_str, db_engine=None)
+                    for c in (res.get("candles") or []):
+                        t_str = str(c.get("time") or "")
+                        if len(t_str) == 16:
+                            t_str = f"{t_str}:00"
+                        if not t_str.startswith(d_str):
+                            continue
+                        dt_c = datetime.strptime(t_str[:19], "%Y-%m-%d %H:%M:%S")
+                        o_px = float(c.get("open") or c.get("close") or 0.0)
+                        l_px = float(c.get("low") or o_px)
+                        h_px = float(c.get("high") or o_px)
+                        c_px = float(c.get("close") or o_px)
+                        if o_px > 0:
+                            ticks.extend([
+                                (dt_c + timedelta(seconds=1), o_px),
+                                (dt_c + timedelta(seconds=15), l_px),
+                                (dt_c + timedelta(seconds=30), h_px),
+                                (dt_c + timedelta(seconds=45), c_px),
+                            ])
+                    cur_d += timedelta(days=1)
+            except Exception:
+                pass
         self.contract_ticks[contract] = ticks
         return ticks
 
