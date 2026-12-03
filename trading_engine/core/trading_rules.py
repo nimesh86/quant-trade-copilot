@@ -455,3 +455,34 @@ def get_concurrency_key(symbol: str) -> str:
     if sym_u in ("CRUDEOIL", "CRUDE", "NATURALGAS", "NATGAS"):
         return "commodity"
     return "equity"
+
+
+def advance_legacy_trailing_ladder(
+    pos: Dict[str, Any],
+    price_high: float,
+    price_low: float,
+    cfg: Any,
+) -> None:
+    """
+    Shared L-01 trailing ladder (be_active + lock_active) used identically by
+    PaperAdapter.update_tick and BacktestAdapter.update_position.
+    """
+    if not getattr(cfg, "use_trailing_ladder", False):
+        return
+    side = pos["side"]
+    entry_px = pos["entry_price"]
+    atr = pos["entry_atr"]
+    if side == "CE":
+        if not pos["be_active"] and price_high >= pos["be_trigger"]:
+            pos["be_active"] = True
+            pos["current_sl"] = max(pos["current_sl"], entry_px + cfg.be_lock_amt_mult * atr)
+        if not pos["lock_active"] and price_high >= pos["lock_trigger"]:
+            pos["lock_active"] = True
+            pos["current_sl"] = max(pos["current_sl"], entry_px + cfg.profit_lock_amt * atr)
+    else:
+        if not pos["be_active"] and price_low <= pos["be_trigger"]:
+            pos["be_active"] = True
+            pos["current_sl"] = min(pos["current_sl"], entry_px - cfg.be_lock_amt_mult * atr)
+        if not pos["lock_active"] and price_low <= pos["lock_trigger"]:
+            pos["lock_active"] = True
+            pos["current_sl"] = min(pos["current_sl"], entry_px - cfg.profit_lock_amt * atr)

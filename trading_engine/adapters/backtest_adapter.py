@@ -126,20 +126,11 @@ class BacktestAdapter(BaseAdapter):
         pos["bars_held"] += 1
         h, l = bar["high"], bar["low"]
         side = pos["side"]
-        entry_px = pos["entry_price"]
-        atr = pos["entry_atr"]
+
+        from trading_engine.core.trading_rules import advance_legacy_trailing_ladder
+        advance_legacy_trailing_ladder(pos, h, l, self.cfg)
 
         if side == "CE":
-            # Multi-step ladder if enabled
-            if getattr(self.cfg, "use_trailing_ladder", False):
-                if not pos["be_active"] and h >= pos["be_trigger"]:
-                    pos["be_active"] = True
-                    pos["current_sl"] = max(pos["current_sl"], entry_px + self.cfg.be_lock_amt_mult * atr)
-
-                if not pos["lock_active"] and h >= pos["lock_trigger"]:
-                    pos["lock_active"] = True
-                    pos["current_sl"] = max(pos["current_sl"], entry_px + self.cfg.profit_lock_amt * atr)
-
             # Target Check
             if h >= pos["target_price"] and l > pos["current_sl"]:
                 return self.close_position("TARGET_HIT", pos["target_price"], bar["timestamp"])
@@ -149,15 +140,6 @@ class BacktestAdapter(BaseAdapter):
                 return self.close_position(reason, pos["current_sl"], bar["timestamp"])
 
         else: # PE
-            if getattr(self.cfg, "use_trailing_ladder", False):
-                if not pos["be_active"] and l <= pos["be_trigger"]:
-                    pos["be_active"] = True
-                    pos["current_sl"] = min(pos["current_sl"], entry_px - self.cfg.be_lock_amt_mult * atr)
-
-                if not pos["lock_active"] and l <= pos["lock_trigger"]:
-                    pos["lock_active"] = True
-                    pos["current_sl"] = min(pos["current_sl"], entry_px - self.cfg.profit_lock_amt * atr)
-
             if l <= pos["target_price"] and h < pos["current_sl"]:
                 return self.close_position("TARGET_HIT", pos["target_price"], bar["timestamp"])
             elif h >= pos["current_sl"]:

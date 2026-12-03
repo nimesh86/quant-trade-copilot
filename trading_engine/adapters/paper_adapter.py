@@ -61,6 +61,9 @@ class PaperAdapter(BacktestAdapter):
         pos = self.active_position
         side = pos["side"]
 
+        from trading_engine.core.trading_rules import advance_legacy_trailing_ladder
+        advance_legacy_trailing_ladder(pos, ltp, ltp, self.cfg)
+
         if side == "CE":
             if ltp >= pos["target_price"]:
                 return self.close_position("TARGET_HIT", pos["target_price"], tick.get("timestamp") or datetime.now())
