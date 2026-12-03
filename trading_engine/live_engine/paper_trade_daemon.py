@@ -3572,11 +3572,12 @@ class PaperTradeDaemon:
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
         from trading_engine.core.trading_rules import get_market_slippage_per_side
-        est_prem = round(float(plan["est_prem"]) + get_market_slippage_per_side("NIFTY", "PAPER"), 2)
+        _n_slip = get_market_slippage_per_side("NIFTY", "PAPER")
+        est_prem = round(float(plan["est_prem"]) + _n_slip, 2)
         lots = plan["lots"]
         units = plan["units"]
-        target_px = plan["target_px"]
-        sl_px = plan["sl_px"]
+        target_px = round(float(plan["target_px"]) + _n_slip, 2)
+        sl_px = round(max(0.05, float(plan["sl_px"]) + _n_slip), 2)
         contract_sym = plan["contract_symbol"]
         opt_type = plan["option_type"]
         pricing_source = plan["pricing_source"]

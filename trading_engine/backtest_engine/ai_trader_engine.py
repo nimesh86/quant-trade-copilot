@@ -879,22 +879,65 @@ class AITraderBacktestEngine:
                 # Manage active trade via UnifiedAITraderStrategy SSOT
                 if active_trade:
                     at = active_trade
-                    should_exit, exit_px, exit_reason, new_trailed = UnifiedAITraderStrategy.evaluate_nifty_position_exit(
-                        direction=at["direction"],
-                        spot_entry=at["spot_entry"],
-                        spot_tgt=at["spot_tgt"],
-                        spot_sl=at["spot_sl"],
-                        atr=at["atr"],
-                        high_px=h,
-                        low_px=l,
-                        close_px=c,
-                        option_premium=at["option_premium"],
-                        bars_held=i - at["entry_idx"],
-                        hm=hm,
-                        trailed=at.get("trailed", False),
-                        opt_target=at.get("target"),
-                        opt_sl=at.get("stop_loss"),
-                    )
+                    from trading_engine.core.sync_switches import is_switch_enabled
+                    if is_switch_enabled("p01_smart_strike_in_backtest", True) and "strike" in at:
+                        if "_sim_entry_prem_ref" not in at:
+                            ref_p, _ = estimate_option_premium("NIFTY", at["spot_entry"], at["strike"], at["option_type"], at["ist_entry"])
+                            at["_sim_entry_prem_ref"] = float(ref_p)
+                        o_bar = float(opens.iloc[i])
+                        prem_en = float(at["option_premium"])
+                        cur_sl = float(at.get("sl", at["stop_loss"]))
+                        cur_tgt = float(at["target"])
+                        cur_peak = float(at.get("peak_price", prem_en))
+                        cur_stage = int(at.get("trailing_stage", 0))
+                        cur_trailed = bool(at.get("trailed", False))
+                        should_exit = False
+                        exit_px = prem_en
+                        exit_reason = ""
+                        for spx in (o_bar, l, h, c):
+                            p_raw, _ = estimate_option_premium("NIFTY", spx, at["strike"], at["option_type"], dt_py)
+                            opt_px = max(0.05, round(prem_en + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                            cur_sl, cur_peak, cur_stage, cur_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
+                                entry_px=prem_en, opt_ltp=opt_px, sl_px=cur_sl,
+                                peak_price=cur_peak, trailing_stage=cur_stage, trailed=cur_trailed,
+                            )
+                            if opt_px <= cur_sl:
+                                should_exit = True
+                                exit_px = round(cur_sl, 2)
+                                exit_reason = f"Trailing SL Hit (+{round(cur_sl - prem_en, 2):.2f} pts)" if cur_trailed else "Stop Loss Hit"
+                                break
+                            if opt_px >= cur_tgt:
+                                should_exit = True
+                                exit_px = round(cur_tgt, 2)
+                                exit_reason = "Target Hit"
+                                break
+                        at["sl"] = cur_sl
+                        at["peak_price"] = cur_peak
+                        at["trailing_stage"] = cur_stage
+                        at["trailed"] = cur_trailed
+                        if not should_exit and dt_py.hour == 15 and dt_py.minute >= 15:
+                            p_raw, _ = estimate_option_premium("NIFTY", c, at["strike"], at["option_type"], dt_py)
+                            exit_px = max(0.05, round(prem_en + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                            should_exit = True
+                            exit_reason = "15:15 Auto Square-Off"
+                        new_trailed = cur_trailed
+                    else:
+                        should_exit, exit_px, exit_reason, new_trailed = UnifiedAITraderStrategy.evaluate_nifty_position_exit(
+                            direction=at["direction"],
+                            spot_entry=at["spot_entry"],
+                            spot_tgt=at["spot_tgt"],
+                            spot_sl=at["spot_sl"],
+                            atr=at["atr"],
+                            high_px=h,
+                            low_px=l,
+                            close_px=c,
+                            option_premium=at["option_premium"],
+                            bars_held=i - at["entry_idx"],
+                            hm=hm,
+                            trailed=at.get("trailed", False),
+                            opt_target=at.get("target"),
+                            opt_sl=at.get("stop_loss"),
+                        )
                     at["trailed"] = new_trailed
                     if should_exit:
                         is_win = (exit_px > at["option_premium"])
@@ -1176,6 +1219,11 @@ class AITraderBacktestEngine:
                         "ist_exit": None,
                         "entry_idx": i,
                         "symbol": info["display_symbol"],
+                        "strike": float(info["strike"]),
+                        "option_type": info["option_type"],
+                        "sl": sl,
+                        "peak_price": prem,
+                        "trailing_stage": 0,
                         "direction": sig_dir,
                         "strategy": strat_name,
                         "entry_price": round(last_c, 2),
@@ -2278,6 +2326,43 @@ class AITraderBacktestEngine:
 
                 if active_trade:
                     at = active_trade
+                    from trading_engine.core.sync_switches import is_switch_enabled
+                    from trading_engine.quant_core.strategies.unified_ai_trader import SENSEX_STRATEGY_CONFIG as _SCFG
+                    if is_switch_enabled("e02_sensex_3stage_trailing", True) and "strike" in at:
+                        if "_sim_entry_prem_ref" not in at:
+                            ref_p, _ = estimate_option_premium("SENSEX", at["spot_entry"], at["strike"], at["option_type"], at["ist_entry"])
+                            at["_sim_entry_prem_ref"] = float(ref_p)
+                            at["entry_price"] = float(at["option_premium"])
+                        ex_reason = None
+                        ex_prem = float(at["option_premium"])
+                        for spx in (o, l, h, c):
+                            p_raw, _ = estimate_option_premium("SENSEX", spx, at["strike"], at["option_type"], dt_py)
+                            opt_px = max(0.5, round(float(at["option_premium"]) + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                            er, epx, _ = UnifiedAITraderStrategy.evaluate_sensex_option_tick(at, opt_px, _SCFG)
+                            if er:
+                                ex_reason = er
+                                ex_prem = epx
+                                break
+                        if not ex_reason and dt_py.hour == 15 and dt_py.minute >= 15:
+                            p_raw, _ = estimate_option_premium("SENSEX", c, at["strike"], at["option_type"], dt_py)
+                            ex_prem = max(0.5, round(float(at["option_premium"]) + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
+                            ex_reason = "15:15 Auto Square-Off"
+                        if ex_reason:
+                            prem = float(at["option_premium"])
+                            is_win = (ex_prem > prem)
+                            at["ist_exit"] = dt_py
+                            at["exit_time"] = dt_py.strftime("%Y-%m-%d %H:%M:%S")
+                            at["exit_price"] = ex_prem
+                            at["exit_reason"] = ex_reason
+                            at["result"] = "WIN" if is_win else "LOSS"
+                            at["pnl"] = round((ex_prem - prem) * at["quantity"], 2)
+                            trades_list.append(at)
+                            consec_losses = 0 if is_win else (consec_losses + 1)
+                            active_trade = None
+                            last_exit_idx = i
+                            day_trade_cnt += 1
+                        continue
+
                     ex = UnifiedAITraderStrategy.evaluate_sensex_position_exit(
                         entry_u=at["spot_entry"],
                         direction=at["direction"],
@@ -2529,6 +2614,12 @@ class AITraderBacktestEngine:
                         "ist_exit": None,
                         "entry_idx": i,
                         "symbol": info["display_symbol"],
+                        "strike": float(info["strike"]),
+                        "option_type": info["option_type"],
+                        "sl": round(max(5.0, prem - float(_SCFG["opt_sl_pts"])), 2),
+                        "peak_price": prem,
+                        "trailing_stage": 0,
+                        "trail_active": False,
                         "direction": sig_dir,
                         "strategy": strat_name,
                         "entry_price": round(last_c, 2),
