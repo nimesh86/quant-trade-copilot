@@ -416,6 +416,60 @@ def _alignment_stats(bt_trades: List[Dict[str, Any]], pp_trades: List[Dict[str, 
     }
 
 
+def validate_trades_against_checklist(
+    symbol: str,
+    side: str,
+    trades: List[Dict[str, Any]],
+    capital: float,
+) -> List[str]:
+    """Generic, config-driven sanity & acceptance checks for a trade list."""
+    from trading_engine.core.trading_rules import DEFAULT_SEGMENT_RULES, get_instrument_spec
+
+    failures: List[str] = []
+    spec = get_instrument_spec(symbol)
+    seg = spec.get("segment", "index")
+    seg_rules = DEFAULT_SEGMENT_RULES.get(seg, {})
+    blocked_slots = seg_rules.get("blocked_time_slots", [])
+
+    prev_exit_dt: Optional[datetime] = None
+    for idx, t in enumerate(trades, 1):
+        d_str = str(t.get("date", "")).strip()
+        en_s = str(t.get("entry_time", "")).strip()
+        ex_s = str(t.get("exit_time", "")).strip()
+        pnl = float(t.get("net_pnl", 0.0) or 0.0)
+        reason = str(t.get("exit_reason", ""))
+
+        try:
+            en_dt = datetime.strptime(f"{d_str} {en_s}", "%Y-%m-%d %H:%M:%S")
+            ex_dt = datetime.strptime(f"{d_str} {ex_s}", "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            failures.append(f"{symbol} {side} #{idx}: invalid timestamp ({d_str} {en_s} -> {ex_s})")
+            continue
+
+        if ex_dt <= en_dt:
+            failures.append(f"{symbol} {side} #{idx}: exit_time <= entry_time ({en_s} -> {ex_s})")
+
+        if prev_exit_dt is not None and en_dt < prev_exit_dt:
+            failures.append(f"{symbol} {side} #{idx}: overlapping trade ({en_dt} < prev exit {prev_exit_dt})")
+        prev_exit_dt = ex_dt
+
+        en_hhmm = en_s[:5]
+        for slot in blocked_slots:
+            if len(slot) == 2 and slot[0] <= en_hhmm < slot[1]:
+                failures.append(f"{symbol} {side} #{idx}: entry {en_hhmm} inside configured blocked slot {slot}")
+
+        hold_secs = (ex_dt - en_dt).total_seconds()
+        if hold_secs < 5 and abs(pnl) > max(capital * 0.10, 5000.0):
+            failures.append(f"{symbol} {side} #{idx}: extreme PnL ₹{pnl:+,.2f} in {hold_secs:.1f}s")
+
+        if "Target Hit" in reason and pnl <= 0:
+            failures.append(f"{symbol} {side} #{idx}: '{reason}' with non-positive net_pnl ₹{pnl:+,.2f}")
+        if "Stop Loss Hit" in reason and pnl >= 0:
+            failures.append(f"{symbol} {side} #{idx}: '{reason}' with non-negative net_pnl ₹{pnl:+,.2f}")
+
+    return failures
+
+
 def generate_report(symbols_filter: Optional[List[str]] = None, output_path: Optional[Path] = None) -> str:
     _cleanup_dynamic_csvs()
     switches = load_sync_switches()
@@ -430,12 +484,15 @@ def generate_report(symbols_filter: Optional[List[str]] = None, output_path: Opt
     ]
 
     details: List[str] = ["", "## Trade-by-Trade Alignment", ""]
+    all_failures: List[str] = []
     for sym, d1, d2, cap in DEFAULT_CASES:
         if symbols_filter and sym not in symbols_filter:
             continue
         bt = run_backtest_case(sym, d1, d2, cap)
         pp = run_paper_case(sym, d1, d2, cap)
         al = _alignment_stats(bt["trades"], pp["trades"])
+        all_failures.extend(validate_trades_against_checklist(sym, "BT", bt["trades"], cap))
+        all_failures.extend(validate_trades_against_checklist(sym, "PP", pp["trades"], cap))
 
         bt_str = f"`{bt['trades_count']}T / {bt['win_rate']}% / ₹{bt['net_pnl']:+,.2f}`"
         pp_str = f"`{pp['trades_count']}T / {pp['win_rate']}% / ₹{pp['net_pnl']:+,.2f}`"
@@ -452,6 +509,14 @@ def generate_report(symbols_filter: Optional[List[str]] = None, output_path: Opt
         for idx, t in enumerate(pp["trades"], 1):
             details.append(f"| PP | {idx} | {t['date']} | {t['entry_time']} | {t['exit_time']} | {t['contract']} | {t['exit_reason']} | ₹{t['net_pnl']:+,.2f} |")
         details.append("")
+
+    lines.extend(["", "## Validation Checklist Status"])
+    if all_failures:
+        lines.append("❌ **FAILED** — Simulator/Trade Validation Errors:")
+        for err in all_failures:
+            lines.append(f"- `{err}`")
+    else:
+        lines.append("✅ **PASSED** — All trades passed config-driven acceptance checks (`trading_engine/docs/validation_acceptance_checklist.md`).")
 
     lines.extend(details)
     lines.extend(["## Active Sync Switches", "```json"])
