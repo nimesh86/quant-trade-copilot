@@ -843,6 +843,7 @@ class AITraderBacktestEngine:
             last_day = ""
             day_start_idx = 25
             last_exit_idx = -999
+            last_exit_dt: Optional[datetime] = None
             day_open = 0.0
             sim_equity = float(capital)
 
@@ -867,6 +868,7 @@ class AITraderBacktestEngine:
                     day_stopped = False
                     active_trade = None
                     last_exit_idx = -999
+                    last_exit_dt = None
                     day_open = float(opens.iloc[i])
 
                 if hm == "09:15" or (day_open == 0.0 and hm >= "09:15"):
@@ -945,9 +947,11 @@ class AITraderBacktestEngine:
                                 units=_q_sim, lots=max(1, _q_sim // 65), lot_size=65,
                                 symbol="NIFTY", exchange="NSE", is_option=True,
                             ).total
+                            _slip_cost_sim = 2.0 * OptionTickReplayer.market_slippage_per_side("NIFTY") * _q_sim
                         except Exception:
                             _chg_sim = 0.0
-                        sim_equity = round(sim_equity + at["pnl"] - _chg_sim, 2)
+                            _slip_cost_sim = 0.0
+                        sim_equity = round(sim_equity + at["pnl"] - _chg_sim - _slip_cost_sim, 2)
                         trades_list.append(at)
 
                         if is_win:
@@ -957,6 +961,7 @@ class AITraderBacktestEngine:
 
                         active_trade = None
                         last_exit_idx = i
+                        last_exit_dt = dt_py
                         day_trade_cnt += 1
                     continue
 
@@ -976,7 +981,11 @@ class AITraderBacktestEngine:
                     continue
                 if blocked_intervals and any(start_t <= hm < end_t for start_t, end_t in blocked_intervals):
                     continue
-                if (i - last_exit_idx) < 15:  # 15-minute cooldown between trades
+                _nf_cd_secs = float(_NCFG.get("cooldown_seconds", 900))
+                if last_exit_dt is not None:
+                    if (dt_py.replace(tzinfo=None) - last_exit_dt.replace(tzinfo=None)).total_seconds() < _nf_cd_secs:
+                        continue
+                elif (i - last_exit_idx) < 15:  # 15-minute cooldown between trades
                     continue
 
                 last_c = c
@@ -1223,6 +1232,7 @@ class AITraderBacktestEngine:
                                 consec_losses += 1
                         ex_min_idx = int((_ex_dt - entry_dt).total_seconds() // 60)
                         last_exit_idx = i + max(1, ex_min_idx)
+                        last_exit_dt = _ex_dt
                         day_trade_cnt += 1
                         continue
 
@@ -2349,6 +2359,7 @@ class AITraderBacktestEngine:
             consec_losses = 0
             last_day = ""
             last_exit_idx = -999
+            last_exit_dt: Optional[datetime] = None
             day_open = 0.0
 
             for i in range(25, len(featured_df)):
@@ -2366,6 +2377,7 @@ class AITraderBacktestEngine:
                     consec_losses = 0
                     active_trade = None
                     last_exit_idx = -999
+                    last_exit_dt = None
                     day_open = float(opens.iloc[i])
 
                 c = float(closes.iloc[i])
@@ -2444,6 +2456,7 @@ class AITraderBacktestEngine:
 
                         active_trade = None
                         last_exit_idx = i
+                        last_exit_dt = dt_py
                         day_trade_cnt += 1
                     continue
 
@@ -2458,7 +2471,11 @@ class AITraderBacktestEngine:
                     continue
                 if blocked_intervals and any(start_t <= hm < end_t for start_t, end_t in blocked_intervals):
                     continue
-                if (i - last_exit_idx) < 10:
+                _sx_cd_secs = float(_SCFG.get("cooldown_seconds", 600))
+                if last_exit_dt is not None:
+                    if (dt_py.replace(tzinfo=None) - last_exit_dt.replace(tzinfo=None)).total_seconds() < _sx_cd_secs:
+                        continue
+                elif (i - last_exit_idx) < 10:
                     continue
 
                 last_c = c
@@ -2663,6 +2680,7 @@ class AITraderBacktestEngine:
                             consec_losses += 1
                         ex_min_idx = int((_ex_dt - entry_dt).total_seconds() // 60)
                         last_exit_idx = i + max(1, ex_min_idx)
+                        last_exit_dt = _ex_dt
                         day_trade_cnt += 1
                         continue
 
@@ -3102,6 +3120,7 @@ class AITraderBacktestEngine:
             consec_losses = 0
             last_day = ""
             last_exit_idx = -999
+            last_exit_dt: Optional[datetime] = None
             day_open = 0.0
 
             for i in range(25, len(spot_df)):
@@ -3119,6 +3138,7 @@ class AITraderBacktestEngine:
                     consec_losses = 0
                     active_trade = None
                     last_exit_idx = -999
+                    last_exit_dt = None
                     day_open = float(opens.iloc[i])
 
                 c = float(closes.iloc[i])
@@ -3160,6 +3180,7 @@ class AITraderBacktestEngine:
 
                         active_trade = None
                         last_exit_idx = i
+                        last_exit_dt = dt_py
                         day_trade_cnt += 1
                     continue
 

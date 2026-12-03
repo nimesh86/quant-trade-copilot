@@ -2375,6 +2375,8 @@ class UnifiedAITraderStrategy:
             peak_price=cur_peak,
             trailing_stage=prev_stage,
             trailed=bool(pos.get("trail_active", pos.get("trailed", False))),
+            trail_trig_pts=float(NIFTY_STRATEGY_CONFIG.get("opt_trail_pts", 14.0)),
+            trail_lock_pts=float(NIFTY_STRATEGY_CONFIG.get("trail_lock_pts", 6.0)),
         )
         pos["peak_price"] = new_peak
         pos["trailing_stage"] = new_stage

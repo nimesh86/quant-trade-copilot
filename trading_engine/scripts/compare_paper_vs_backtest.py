@@ -77,6 +77,7 @@ class _RealTickHelper:
         self.date_to = date_to
         self.conn = None
         self.minute_prices: Dict[str, Dict[str, float]] = {}
+        self.minute_open_prices: Dict[str, Dict[str, float]] = {}
         self.contract_ticks: Dict[str, List[Tuple[datetime, float]]] = {}
         self._year = int(date_from[:4])
         self._init()
@@ -93,6 +94,7 @@ class _RealTickHelper:
                 """
                 SELECT time_bucket('1 minute', timestamp) AS bucket,
                        symbol,
+                       first(price, timestamp) AS open_px,
                        last(price, timestamp) AS close_px
                 FROM tick_data
                 WHERE symbol LIKE %s
@@ -104,23 +106,27 @@ class _RealTickHelper:
                 """,
                 (f"{self.symbol}%", f"{self.date_from} 00:00:00+05:30", f"{self.date_to} 00:00:00+05:30"),
             )
-            for bucket, c_sym, px in cur.fetchall():
+            for bucket, c_sym, open_px, px in cur.fetchall():
                 if hasattr(bucket, "tzinfo") and bucket.tzinfo is not None:
                     from zoneinfo import ZoneInfo
                     bucket = bucket.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
                 m_key = bucket.strftime("%Y-%m-%d %H:%M:00")
                 if float(px) > 1.0:
                     self.minute_prices.setdefault(m_key, {})[c_sym] = float(px)
+                if float(open_px) > 1.0:
+                    self.minute_open_prices.setdefault(m_key, {})[c_sym] = float(open_px)
         except Exception:
             self.conn = None
             self.minute_prices = {}
+            self.minute_open_prices = {}
 
     @property
     def has_data(self) -> bool:
-        return bool(self.minute_prices)
+        return bool(self.minute_prices or self.minute_open_prices)
 
-    def push_minute(self, minute_key: str) -> bool:
-        prices = self.minute_prices.get(minute_key)
+    def push_minute(self, minute_key: str, use_open: bool = False) -> bool:
+        src = self.minute_open_prices if use_open else self.minute_prices
+        prices = src.get(minute_key)
         if not prices:
             return False
         for c_sym, px in prices.items():
@@ -140,7 +146,10 @@ class _RealTickHelper:
         try:
             import re
             from zoneinfo import ZoneInfo
-            m = re.search(r"(\d+)(CE|PE)$", contract.replace(" ", "").upper())
+            _c_up = contract.strip().upper()
+            m = re.search(r"\s(\d+)\s*(CE|PE)$", _c_up)
+            if not m:
+                m = re.search(r"^\D+\d{2}(?:[1-9OND]\d{2}|[A-Z]{3})(\d+)(CE|PE)$", _c_up)
             cur = self.conn.cursor()
             if m:
                 strike_str, ot = m.group(1), m.group(2)
@@ -197,13 +206,25 @@ class _RealTickHelper:
                         h_px = float(c.get("high") or o_px)
                         c_px = float(c.get("close") or o_px)
                         if o_px > 0:
-                            ticks.extend([
-                                (dt_c + timedelta(seconds=1), o_px),
-                                (dt_c + timedelta(seconds=15), l_px),
-                                (dt_c + timedelta(seconds=30), h_px),
-                                (dt_c + timedelta(seconds=45), c_px),
-                            ])
-                            self.minute_prices.setdefault(dt_c.strftime("%Y-%m-%d %H:%M:00"), {})[contract] = c_px
+                            from trading_engine.core.sync_switches import load_sync_switches
+                            _trail_first = bool(load_sync_switches().get("e03_candle_replay_trail_first", True))
+                            if _trail_first:
+                                ticks.extend([
+                                    (dt_c + timedelta(seconds=1), o_px),
+                                    (dt_c + timedelta(seconds=15), h_px),
+                                    (dt_c + timedelta(seconds=30), l_px),
+                                    (dt_c + timedelta(seconds=45), c_px),
+                                ])
+                            else:
+                                ticks.extend([
+                                    (dt_c + timedelta(seconds=1), o_px),
+                                    (dt_c + timedelta(seconds=15), l_px),
+                                    (dt_c + timedelta(seconds=30), h_px),
+                                    (dt_c + timedelta(seconds=45), c_px),
+                                ])
+                            c_mkey = dt_c.strftime("%Y-%m-%d %H:%M:00")
+                            self.minute_prices.setdefault(c_mkey, {})[contract] = c_px
+                            self.minute_open_prices.setdefault(c_mkey, {})[contract] = o_px
                 cur_d += timedelta(days=1)
         except Exception:
             pass
@@ -402,7 +423,7 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
                     d._evaluate_active_position_tick(c_sym, tick_px, tick_ts)
                 if d.active_trades.get(seg_key):
                     d._evaluate_active_position_tick(symbol, c, dt_py + timedelta(seconds=59))
-            else:
+            elif not ticks:
                 if "_sim_entry_prem_ref" not in pos:
                     spot_en = float(pos.get("spot_at_entry") or pos.get("entry_underlying") or o)
                     ref_prem, _ = estimate_option_premium(symbol, spot_en, strike, opt_type, entry_dt)
@@ -420,9 +441,15 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
                     d._evaluate_active_position_tick(symbol, spot_px, tick_ts)
 
         m_key = dt_py.strftime("%Y-%m-%d %H:%M:00")
+        open_m_key = bar_close_dt.strftime("%Y-%m-%d %H:%M:00")
         if real_ticks.has_data:
-            real_ticks.push_minute(m_key)
-        pushed_syms = real_ticks.minute_prices.get(m_key, {}) if real_ticks.has_data else {}
+            if not real_ticks.push_minute(open_m_key, use_open=True):
+                real_ticks.push_minute(m_key, use_open=False)
+        pushed_syms = (
+            real_ticks.minute_open_prices.get(open_m_key)
+            or real_ticks.minute_prices.get(m_key)
+            or {}
+        ) if real_ticks.has_data else {}
         for ot in ("CE", "PE"):
             info = get_canonical_contract_info(symbol, c, "CALL" if ot == "CE" else "PUT", dt_py, otm_steps=0)
             disp_s = info["display_symbol"]
@@ -430,9 +457,15 @@ def run_paper_case(symbol: str, date_from: str, date_to: str, capital: float) ->
                 prem = 0.0
                 if real_ticks.has_data or symbol in ("NIFTY", "SENSEX"):
                     tks = real_ticks.get_ticks_for_contract(disp_s)
-                    m_tks = [px for ts, px in tks if dt_py <= ts < (dt_py + timedelta(minutes=1)) and px > 1.0]
-                    if m_tks:
-                        prem = float(m_tks[-1])
+                    open_tks = [px for ts, px in tks if bar_close_dt <= ts < (bar_close_dt + timedelta(minutes=1)) and px > 1.0]
+                    if not open_tks:
+                        open_tks = [px for ts, px in tks if bar_close_dt <= ts <= (bar_close_dt + timedelta(minutes=3)) and px > 1.0]
+                    if open_tks:
+                        prem = float(open_tks[0])
+                    else:
+                        m_tks = [px for ts, px in tks if dt_py <= ts < (dt_py + timedelta(minutes=1)) and px > 1.0]
+                        if m_tks:
+                            prem = float(m_tks[-1])
                 if prem <= 0:
                     prem, _ = estimate_option_premium(symbol, c, info["strike"], ot, dt_py)
                 _push_bus(disp_s, prem)
