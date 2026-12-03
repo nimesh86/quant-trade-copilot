@@ -337,13 +337,8 @@ class AITraderBacktestEngine:
         blocked_intervals = risk_rules["blocked_intervals"]
 
         # Check recompute checkbox flag
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         generated_csv_name = None
         if recompute_signals:
@@ -1362,13 +1357,8 @@ class AITraderBacktestEngine:
         except Exception:
             max_trades_day = 4
 
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         df = cls.load_crude_candles(date_from, date_to, warmup_days=4)
         base_params = {
@@ -1714,13 +1704,8 @@ class AITraderBacktestEngine:
         except Exception:
             max_trades_day = 4
 
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         df = cls.load_gold_candles(date_from, date_to, warmup_days=4)
         base_params = {
@@ -2471,13 +2456,8 @@ class AITraderBacktestEngine:
         risk_rules = cls._load_risk_and_segment_rules(params, segment_key="index")
         blocked_intervals = risk_rules["blocked_intervals"]
 
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         base_params = {
             "symbol": "SENSEX",
@@ -3020,13 +3000,8 @@ class AITraderBacktestEngine:
         risk_rules = cls._load_risk_and_segment_rules(params, segment_key="index")
         blocked_intervals = risk_rules["blocked_intervals"]
 
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         base_params = {
             "symbol": "BANKNIFTY",
@@ -3706,13 +3681,8 @@ class AITraderBacktestEngine:
         def _seg_key_for(sym_name: str) -> str:
             return get_segment_key(sym_name)
 
-        recompute_signals = bool(
-            params.get("recomputeSignals")
-            or params.get("recompute_signals")
-            or params.get("recompute")
-            or params.get("generateNewCsv")
-            or params.get("generate_new_csv")
-        )
+        from trading_engine.core.trading_rules import resolve_recompute_signals
+        recompute_signals = resolve_recompute_signals(params)
 
         # 1. Resolve selected symbols and segments
         raw_symbols = params.get("symbols")

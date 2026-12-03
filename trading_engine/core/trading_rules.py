@@ -373,3 +373,21 @@ def sanitize_nifty_bar(
         modified = True
 
     return bar, modified
+
+
+def resolve_recompute_signals(params: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    Shared resolver for Backtest recompute_signals (S-01).
+    Respects explicit caller flags (recomputeSignals / recompute_signals / recompute /
+    generateNewCsv / generate_new_csv) if provided; otherwise defaults to
+    s01_default_recompute_signals from sync_switches.py.
+    """
+    p = params or {}
+    for k in ("recomputeSignals", "recompute_signals", "recompute", "generateNewCsv", "generate_new_csv"):
+        if k in p and p[k] is not None:
+            return bool(p[k])
+    try:
+        from trading_engine.core.sync_switches import is_switch_enabled
+        return is_switch_enabled("s01_default_recompute_signals", True)
+    except Exception:
+        return True

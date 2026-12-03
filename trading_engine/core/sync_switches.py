@@ -27,7 +27,7 @@ DEFAULT_SYNC_SWITCHES: Dict[str, Any] = {
     "d05_sanitize_nifty_bars": True,
 
     # 2. Signal & Strategy Evaluation
-    "s01_default_recompute_signals": False,
+    "s01_default_recompute_signals": True,
     "s02_use_nifty_futures_features": False,
     "s03_sensex_unified_prefilters": True,
     "s04_banknifty_unified_routing": False,
