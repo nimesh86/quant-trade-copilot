@@ -2487,57 +2487,12 @@ class PaperTradeDaemon:
                 pos["buyer_strength"] = self.buyer_strength
                 pos["seller_strength"] = self.seller_strength
 
-                # Unified 3-Stage Trailing Stop Ladder (Single Source of Truth aligned with Backtest TradeLifecycleManager)
-                pos["peak_price"] = max(pos.get("peak_price", pos["entry_price"]), opt_ltp)
-                gain_from_entry = pos["peak_price"] - pos["entry_price"]
-                entry_px = pos["entry_price"]
-
-                # Scale trailing thresholds dynamically for lower-premium options (<= 40)
-                if entry_px <= 40.0:
-                    be_thresh = max(2.0, round(entry_px * 0.18, 2))
-                    be_lock = max(0.5, round(entry_px * 0.08, 2))
-                    p2_thresh = max(3.0, round(entry_px * 0.25, 2))
-                    p2_lock = max(1.5, round(entry_px * 0.16, 2))
-                    peak_trail_dist = max(1.5, round(entry_px * 0.12, 2))
-                    stage3_thresh = p2_thresh + 3.0
-                else:
-                    be_thresh = 10.0
-                    be_lock = 2.0
-                    p2_thresh = 16.0
-                    p2_lock = 10.0
-                    peak_trail_dist = 8.0
-                    stage3_thresh = 26.0
-
-                # Stage 1: Break-Even Lock (+10 pts gain locks +2.0 pts profit)
-                if pos.get("trailing_stage", 0) < 1 and gain_from_entry >= be_thresh:
-                    pos["trailing_stage"] = 1
-                    pos["trail_active"] = True
-                    pos["sl"] = max(pos["sl"], round(entry_px + be_lock, 2))
-                    logger.info(f"🛡️ [STAGE 1 BE-LOCK] {contract_sym} gain +{gain_from_entry:.1f} pts. SL moved to ₹{pos['sl']:.2f}")
-
-                # Stage 2: Profit Lock (+16 pts gain locks +10.0 pts profit)
-                if pos.get("trailing_stage", 0) < 2 and gain_from_entry >= p2_thresh:
-                    pos["trailing_stage"] = 2
-                    pos["trail_active"] = True
-                    pos["sl"] = max(pos["sl"], round(entry_px + p2_lock, 2))
-                    logger.info(f"🛡️ [STAGE 2 PROFIT-LOCK] {contract_sym} gain +{gain_from_entry:.1f} pts. SL moved to ₹{pos['sl']:.2f}")
-
-                # Stage 3: Peak Trailing (+26 pts gain trails 8.0 pts behind peak price)
-                if gain_from_entry >= stage3_thresh:
-                    pos["trailing_stage"] = 3
-                    pos["trail_active"] = True
-                    trailing_level = round(pos["peak_price"] - peak_trail_dist, 2)
-                    pos["sl"] = max(pos["sl"], trailing_level)
-
-                # Check Stop Loss Hit / Trailing SL Hit
-                if opt_ltp <= pos["sl"]:
-                    reason = f"Trailing SL Hit (+{pos['points_gained']:.2f} pts)" if pos.get("trail_active") else "Stop Loss Hit"
-                    self._close_active_trade(reason=reason, exit_price=pos["sl"], exit_time=now, trade_to_close=pos)
-                    continue
-
-                # Check Target Hit
-                if opt_ltp >= pos["target"]:
-                    self._close_active_trade(reason="Target Hit", exit_price=pos["target"], exit_time=now, trade_to_close=pos)
+                # Shared SSOT 3-Stage Trailing Stop & SL/Target Evaluator (UnifiedAITraderStrategy)
+                exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_nifty_option_tick(pos, opt_ltp)
+                if trail_new:
+                    logger.info(f"🛡️ [TRAIL STAGE {pos.get('trailing_stage', 0)}] {contract_sym} SL moved to ₹{pos['sl']:.2f}")
+                if exit_reason:
+                    self._close_active_trade(reason=exit_reason, exit_price=exit_px, exit_time=now, trade_to_close=pos)
                     continue
 
                 # Auto Square-Off at 15:15 IST
@@ -3571,13 +3526,12 @@ class PaperTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        from trading_engine.core.trading_rules import get_market_slippage_per_side
-        _n_slip = get_market_slippage_per_side("NIFTY", "PAPER")
-        est_prem = round(float(plan["est_prem"]) + _n_slip, 2)
+        from trading_engine.core.trading_rules import apply_entry_slippage_to_plan
+        est_prem, target_px, sl_px = apply_entry_slippage_to_plan(
+            "NIFTY", plan["est_prem"], plan["target_px"], plan["sl_px"], "PAPER"
+        )
         lots = plan["lots"]
         units = plan["units"]
-        target_px = round(float(plan["target_px"]) + _n_slip, 2)
-        sl_px = round(max(0.05, float(plan["sl_px"]) + _n_slip), 2)
         contract_sym = plan["contract_symbol"]
         opt_type = plan["option_type"]
         pricing_source = plan["pricing_source"]
@@ -3708,12 +3662,12 @@ class PaperTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        from trading_engine.core.trading_rules import get_market_slippage_per_side
-        est_prem = round(float(plan["est_prem"]) + get_market_slippage_per_side("SENSEX", "PAPER"), 2)
+        from trading_engine.core.trading_rules import apply_entry_slippage_to_plan
+        est_prem, target_px, sl_px = apply_entry_slippage_to_plan(
+            "SENSEX", plan["est_prem"], plan["target_opt"], plan["sl_opt"], "PAPER"
+        )
         lots = plan["lots"]
         units = plan["units"]
-        target_px = plan["target_opt"]
-        sl_px = plan["sl_opt"]
         contract_sym = plan["contract_symbol"]
         opt_type = plan["option_type"]
         pricing_source = plan["pricing_source"]

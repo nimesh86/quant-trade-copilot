@@ -1623,16 +1623,12 @@ class LiveTradeDaemon:
                 pos["buyer_strength"] = self.buyer_strength
                 pos["seller_strength"] = self.seller_strength
 
-                # Check Stop Loss Hit (STRICTLY ON REAL OPTION TICK)
-                if opt_ltp <= pos["sl"]:
-                    pts_diff = round(pos["entry_price"] - opt_ltp, 2)
-                    self._close_active_trade(reason=f"Stop Loss Hit (-{pts_diff:.1f} pts Option)", exit_price=opt_ltp, exit_time=now, trade_to_close=pos)
-                    continue
-
-                # Check Target Hit (STRICTLY ON REAL OPTION TICK)
-                if opt_ltp >= pos["target"]:
-                    pts_diff = round(opt_ltp - pos["entry_price"], 2)
-                    self._close_active_trade(reason=f"Target Hit (+{pts_diff:.1f} pts Option)", exit_price=opt_ltp, exit_time=now, trade_to_close=pos)
+                # Shared SSOT 3-Stage Trailing Stop & SL/Target Evaluator (UnifiedAITraderStrategy)
+                exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_nifty_option_tick(pos, opt_ltp)
+                if trail_new:
+                    logger.info(f"🛡️ [LIVE TRAIL STAGE {pos.get('trailing_stage', 0)}] {contract_sym} SL moved to ₹{pos['sl']:.2f}")
+                if exit_reason:
+                    self._close_active_trade(reason=exit_reason, exit_price=exit_px, exit_time=now, trade_to_close=pos)
                     continue
 
                 # Auto Square-Off at 15:15 IST
@@ -2594,11 +2590,12 @@ class LiveTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        est_prem = plan["est_prem"]
+        from trading_engine.core.trading_rules import apply_entry_slippage_to_plan
+        est_prem, target_px, sl_px = apply_entry_slippage_to_plan(
+            "NIFTY", plan["est_prem"], plan["target_px"], plan["sl_px"], "LIVE"
+        )
         lots = plan["lots"]
         units = plan["units"]
-        target_px = plan["target_px"]
-        sl_px = plan["sl_px"]
         contract_sym = plan["contract_symbol"]
         opt_type = plan["option_type"]
 
@@ -2746,11 +2743,12 @@ class LiveTradeDaemon:
         self.equity_blocked_capital = plan["required_margin"]
         self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
 
-        est_prem = plan["est_prem"]
+        from trading_engine.core.trading_rules import apply_entry_slippage_to_plan
+        est_prem, target_px, sl_px = apply_entry_slippage_to_plan(
+            "SENSEX", plan["est_prem"], plan["target_opt"], plan["sl_opt"], "LIVE"
+        )
         lots = plan["lots"]
         units = plan["units"]
-        target_px = plan["target_opt"]
-        sl_px = plan["sl_opt"]
         contract_sym = plan["contract_symbol"]
         opt_type = plan["option_type"]
 

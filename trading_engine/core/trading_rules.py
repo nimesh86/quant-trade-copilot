@@ -428,6 +428,22 @@ def get_market_slippage_per_side(symbol: str, execution_mode: str = "PAPER") -> 
     return 1.50 if "SENSEX" in str(symbol or "").upper() else 0.50
 
 
+def apply_entry_slippage_to_plan(
+    symbol: str,
+    est_prem: float,
+    target_px: float,
+    sl_px: float,
+    execution_mode: str = "PAPER",
+) -> Tuple[float, float, float]:
+    """Apply entry-side market slippage uniformly to fill, target, and SL prices."""
+    slip = get_market_slippage_per_side(symbol, execution_mode)
+    return (
+        round(float(est_prem) + slip, 2),
+        round(float(target_px) + slip, 2),
+        round(max(0.05, float(sl_px) + slip), 2),
+    )
+
+
 def get_concurrency_key(symbol: str) -> str:
     """
     Shared R-01 concurrency lock key:

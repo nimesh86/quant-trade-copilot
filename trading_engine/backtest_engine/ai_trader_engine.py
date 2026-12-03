@@ -897,24 +897,13 @@ class AITraderBacktestEngine:
                         for spx in (o_bar, l, h, c):
                             p_raw, _ = estimate_option_premium("NIFTY", spx, at["strike"], at["option_type"], dt_py)
                             opt_px = max(0.05, round(prem_en + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
-                            cur_sl, cur_peak, cur_stage, cur_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
-                                entry_px=prem_en, opt_ltp=opt_px, sl_px=cur_sl,
-                                peak_price=cur_peak, trailing_stage=cur_stage, trailed=cur_trailed,
-                            )
-                            if opt_px <= cur_sl:
+                            er, epx, _ = UnifiedAITraderStrategy.evaluate_nifty_option_tick(at, opt_px)
+                            if er:
                                 should_exit = True
-                                exit_px = round(cur_sl, 2)
-                                exit_reason = f"Trailing SL Hit (+{round(cur_sl - prem_en, 2):.2f} pts)" if cur_trailed else "Stop Loss Hit"
+                                exit_px = epx
+                                exit_reason = er
                                 break
-                            if opt_px >= cur_tgt:
-                                should_exit = True
-                                exit_px = round(cur_tgt, 2)
-                                exit_reason = "Target Hit"
-                                break
-                        at["sl"] = cur_sl
-                        at["peak_price"] = cur_peak
-                        at["trailing_stage"] = cur_stage
-                        at["trailed"] = cur_trailed
+                        cur_trailed = bool(at.get("trailed", False))
                         if not should_exit and dt_py.hour == 15 and dt_py.minute >= 15:
                             p_raw, _ = estimate_option_premium("NIFTY", c, at["strike"], at["option_type"], dt_py)
                             exit_px = max(0.05, round(prem_en + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))

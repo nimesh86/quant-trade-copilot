@@ -2953,6 +2953,45 @@ class UnifiedAITraderStrategy:
         return round(new_sl, 2), new_peak, new_stage, new_trailed
 
     @staticmethod
+    def evaluate_nifty_option_tick(
+        pos: Dict[str, Any],
+        opt_ltp: float,
+    ) -> Tuple[Optional[str], float, bool]:
+        """
+        Shared SSOT tick evaluator for NIFTY option positions across Backtest, Paper & Live.
+        Uses 3-stage advance_option_trailing_sl and exact pos["sl"]/pos["target"] fills.
+        Returns (exit_reason, exit_price, trail_newly_activated).
+        """
+        entry_px = float(pos["entry_price"])
+        prev_stage = int(pos.get("trailing_stage", 0))
+        cur_sl = float(pos["sl"])
+        cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+        new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
+            entry_px=entry_px,
+            opt_ltp=float(opt_ltp),
+            sl_px=cur_sl,
+            peak_price=cur_peak,
+            trailing_stage=prev_stage,
+            trailed=bool(pos.get("trail_active", pos.get("trailed", False))),
+        )
+        pos["peak_price"] = new_peak
+        pos["trailing_stage"] = new_stage
+        pos["trail_active"] = new_trailed
+        pos["trailed"] = new_trailed
+        trail_newly_activated = (new_sl > cur_sl) or (new_stage > prev_stage)
+        pos["sl"] = new_sl
+
+        if float(opt_ltp) <= new_sl:
+            reason = f"Trailing SL Hit (+{round(new_sl - entry_px, 2):.2f} pts)" if new_trailed else "Stop Loss Hit"
+            return reason, round(new_sl, 2), trail_newly_activated
+
+        tgt_px = float(pos["target"])
+        if float(opt_ltp) >= tgt_px:
+            return "Target Hit", round(tgt_px, 2), trail_newly_activated
+
+        return None, float(opt_ltp), trail_newly_activated
+
+    @staticmethod
     def evaluate_sensex_option_tick(
         pos: Dict[str, Any],
         opt_ltp: float,
