@@ -2319,35 +2319,30 @@ class UnifiedAITraderStrategy:
     ) -> Tuple[float, float, int, bool]:
         """
         Update TSL ONLY when a 1-minute option candle closes (never mid-candle on a raw tick).
-        Uses the closed candle's H-L for volatility projection and closed candle's Close
-        to advance the 3-stage TSL ladder.
+        Requires the closed candle's Close to clear (prev_closed_close + prev_closed_height)
+        before activating/advancing TSL, preventing premature TSL hits inside candle noise.
         """
         px = float(opt_ltp)
-        if float(trail_trig_pts) < 20.0:
-            return UnifiedAITraderStrategy.advance_option_trailing_sl(
-                entry_px=entry_px,
-                opt_ltp=px,
-                sl_px=sl_px,
-                peak_price=peak_price,
-                trailing_stage=trailing_stage,
-                trailed=trailed,
-                trail_trig_pts=trail_trig_pts,
-                trail_lock_pts=trail_lock_pts,
-                tgt_pts=tgt_pts,
-            )
         hls = vol_state.setdefault("recent_hls", [])
 
-        # Explicit closed-candle mode (used by _replay_on_option_candles)
-        if candle_close_px is not None and candle_hl is not None:
-            hl = max(0.0, float(candle_hl))
+        def _on_closed_candle(closed_c: float, closed_hl: float) -> Tuple[float, float, int, bool]:
+            hl = max(0.0, float(closed_hl))
             hls.append(hl)
             if len(hls) > 5:
                 del hls[:-5]
+            prev_req = vol_state.get("req_breakout_px")
+            vol_state["req_breakout_px"] = round(closed_c + hl, 2)
+            # First closed candle after entry only sets the baseline (never activates TSL on entry candle)
+            if prev_req is None:
+                return round(float(sl_px), 2), float(peak_price), int(trailing_stage), bool(trailed)
+            # Subsequent closed candles must clear prev_close + prev_height
+            if closed_c < float(prev_req):
+                return round(float(sl_px), 2), float(peak_price), int(trailing_stage), bool(trailed)
             avg_hl = sum(hls) / len(hls)
             vol_pts = round(max(avg_hl, hl) * 1.25, 2)
             return UnifiedAITraderStrategy.advance_option_trailing_sl(
                 entry_px=entry_px,
-                opt_ltp=float(candle_close_px),
+                opt_ltp=closed_c,
                 sl_px=sl_px,
                 peak_price=peak_price,
                 trailing_stage=trailing_stage,
@@ -2357,6 +2352,10 @@ class UnifiedAITraderStrategy:
                 vol_pts=vol_pts,
                 tgt_pts=tgt_pts,
             )
+
+        # Explicit closed-candle mode (used by _replay_on_option_candles)
+        if candle_close_px is not None and candle_hl is not None:
+            return _on_closed_candle(float(candle_close_px), float(candle_hl))
 
         # Tick-stream mode: accumulate current forming 1-min candle; advance TSL only on minute rollover
         cur_min = now.strftime("%Y-%m-%d %H:%M") if now is not None else None
@@ -2364,27 +2363,11 @@ class UnifiedAITraderStrategy:
         if cur_min is not None and prev_min is not None and cur_min != prev_min:
             prev_hl = max(0.0, float(vol_state.get("cur_h", px)) - float(vol_state.get("cur_l", px)))
             prev_c = float(vol_state.get("cur_c", px))
-            hls.append(prev_hl)
-            if len(hls) > 5:
-                del hls[:-5]
-            avg_hl = sum(hls) / len(hls)
-            vol_pts = round(max(avg_hl, prev_hl) * 1.25, 2)
             vol_state["cur_min"] = cur_min
             vol_state["cur_h"] = px
             vol_state["cur_l"] = px
             vol_state["cur_c"] = px
-            return UnifiedAITraderStrategy.advance_option_trailing_sl(
-                entry_px=entry_px,
-                opt_ltp=prev_c,
-                sl_px=sl_px,
-                peak_price=peak_price,
-                trailing_stage=trailing_stage,
-                trailed=trailed,
-                trail_trig_pts=trail_trig_pts,
-                trail_lock_pts=trail_lock_pts,
-                vol_pts=vol_pts,
-                tgt_pts=tgt_pts,
-            )
+            return _on_closed_candle(prev_c, prev_hl)
 
         if cur_min is not None and prev_min is None:
             vol_state["cur_min"] = cur_min
