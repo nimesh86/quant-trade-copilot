@@ -62,6 +62,8 @@ class OptionTickReplayer:
         trailed: bool,
         trail_trig_pts: float = 11.0,
         trail_lock_pts: float = 4.0,
+        vol_pts: float = 0.0,
+        tgt_pts: Optional[float] = None,
     ) -> Tuple[float, float, int, bool]:
         """Delegate to UnifiedAITraderStrategy.advance_option_trailing_sl SSOT."""
         from trading_engine.quant_core.strategies.unified_ai_trader import UnifiedAITraderStrategy
@@ -74,6 +76,8 @@ class OptionTickReplayer:
             trailed=trailed,
             trail_trig_pts=trail_trig_pts,
             trail_lock_pts=trail_lock_pts,
+            vol_pts=vol_pts,
+            tgt_pts=tgt_pts,
         )
 
     def replay_trade_on_ticks(
@@ -179,10 +183,14 @@ class OptionTickReplayer:
                 f"{timeout_minutes}-Min Timeout Exit" if timeout_minutes else "EOD Square-off"
             )
 
+            from trading_engine.quant_core.strategies.unified_ai_trader import UnifiedAITraderStrategy
+            vol_state: Dict[str, Any] = {}
             for ts_tick, t_px, t_bid in ticks:
                 px = float(t_bid or t_px or 0.0)
                 if px <= 0:
                     continue
+                ts_naive_t = ts_tick.replace(tzinfo=None) if getattr(ts_tick, "tzinfo", None) else ts_tick
+                vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, px, now=ts_naive_t)
                 sl_px, peak_price, trailing_stage, trailed = self._advance_paper_trailing_sl(
                     entry_px=entry_px,
                     opt_ltp=px,
@@ -192,6 +200,8 @@ class OptionTickReplayer:
                     trailed=trailed,
                     trail_trig_pts=trail_trig_pts,
                     trail_lock_pts=trail_lock_pts,
+                    vol_pts=vol_pts,
+                    tgt_pts=tgt_pts,
                 )
                 if px <= sl_px:
                     exit_px = sl_px
@@ -329,11 +339,16 @@ class OptionTickReplayer:
         )
 
         from trading_engine.core.sync_switches import load_sync_switches
+        from trading_engine.quant_core.strategies.unified_ai_trader import UnifiedAITraderStrategy
         trail_first = bool(load_sync_switches().get("e03_candle_replay_trail_first", True))
+        vol_state: Dict[str, Any] = {}
 
         for b in fwd:
             hi = float(b["high"])
             lo = float(b["low"])
+            vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(
+                vol_state, hi, candle_hl=max(0.0, hi - lo)
+            )
             if trail_first:
                 sl_px, peak_price, trailing_stage, trailed = self._advance_paper_trailing_sl(
                     entry_px=entry_px,
@@ -344,6 +359,8 @@ class OptionTickReplayer:
                     trailed=trailed,
                     trail_trig_pts=trail_trig_pts,
                     trail_lock_pts=trail_lock_pts,
+                    vol_pts=vol_pts,
+                    tgt_pts=tgt_pts,
                 )
             if lo <= sl_px:
                 exit_px = sl_px
@@ -365,6 +382,8 @@ class OptionTickReplayer:
                     trailed=trailed,
                     trail_trig_pts=trail_trig_pts,
                     trail_lock_pts=trail_lock_pts,
+                    vol_pts=vol_pts,
+                    tgt_pts=tgt_pts,
                 )
 
         if exit_ts <= en_dt:

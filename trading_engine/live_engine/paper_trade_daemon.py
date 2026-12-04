@@ -2432,7 +2432,7 @@ class PaperTradeDaemon:
                     pos["points"] = pts_opt
                     pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
 
-                    exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_sensex_option_tick(pos, ltp, cfg)
+                    exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_sensex_option_tick(pos, ltp, cfg, now=now)
                     if trail_new:
                         logger.info(
                             f"🛡️ [SENSEX TRAILING SL ACTIVATED] {contract_sym} +{pts_opt:.1f} pts | "
@@ -2488,7 +2488,7 @@ class PaperTradeDaemon:
                 pos["seller_strength"] = self.seller_strength
 
                 # Shared SSOT 3-Stage Trailing Stop & SL/Target Evaluator (UnifiedAITraderStrategy)
-                exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_nifty_option_tick(pos, opt_ltp)
+                exit_reason, exit_px, trail_new = self.strategy_evaluator.evaluate_nifty_option_tick(pos, opt_ltp, now=now)
                 if trail_new:
                     logger.info(f"🛡️ [TRAIL STAGE {pos.get('trailing_stage', 0)}] {contract_sym} SL moved to ₹{pos['sl']:.2f}")
                 if exit_reason:

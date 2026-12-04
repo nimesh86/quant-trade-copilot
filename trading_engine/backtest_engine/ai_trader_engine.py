@@ -900,7 +900,7 @@ class AITraderBacktestEngine:
                         for spx in (o_bar, l, h, c):
                             p_raw, _ = estimate_option_premium("NIFTY", spx, at["strike"], at["option_type"], dt_py)
                             opt_px = max(0.05, round(prem_en + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
-                            er, epx, _ = UnifiedAITraderStrategy.evaluate_nifty_option_tick(at, opt_px)
+                            er, epx, _ = UnifiedAITraderStrategy.evaluate_nifty_option_tick(at, opt_px, now=dt_py)
                             if er:
                                 should_exit = True
                                 exit_px = epx
@@ -2399,7 +2399,7 @@ class AITraderBacktestEngine:
                         for spx in (o, l, h, c):
                             p_raw, _ = estimate_option_premium("SENSEX", spx, at["strike"], at["option_type"], dt_py)
                             opt_px = max(0.5, round(float(at["option_premium"]) + (float(p_raw) - at["_sim_entry_prem_ref"]), 2))
-                            er, epx, _ = UnifiedAITraderStrategy.evaluate_sensex_option_tick(at, opt_px, _SCFG)
+                            er, epx, _ = UnifiedAITraderStrategy.evaluate_sensex_option_tick(at, opt_px, _SCFG, now=dt_py)
                             if er:
                                 ex_reason = er
                                 ex_prem = epx

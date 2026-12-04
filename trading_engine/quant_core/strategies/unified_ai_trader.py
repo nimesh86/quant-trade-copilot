@@ -2301,6 +2301,49 @@ class UnifiedAITraderStrategy:
         }
 
     @staticmethod
+    @staticmethod
+    def update_option_candle_volatility(
+        vol_state: Dict[str, Any],
+        opt_ltp: float,
+        now: Optional[datetime] = None,
+        candle_hl: Optional[float] = None,
+    ) -> float:
+        """
+        Track rolling 1-min option candle height (H - L) and return projected
+        next-candle volatility = max(avg_hl_last5, current_bar_hl) * 1.25.
+        """
+        px = float(opt_ltp)
+        if candle_hl is not None:
+            hl = max(0.0, float(candle_hl))
+            hls = vol_state.setdefault("recent_hls", [])
+            hls.append(hl)
+            if len(hls) > 5:
+                del hls[:-5]
+            avg_hl = sum(hls) / len(hls)
+            return round(max(avg_hl, hl) * 1.25, 2)
+
+        hls = vol_state.setdefault("recent_hls", [])
+        cur_min = now.strftime("%Y-%m-%d %H:%M") if now is not None else None
+        prev_min = vol_state.get("cur_min")
+        if cur_min is not None and prev_min is not None and cur_min != prev_min:
+            prev_hl = max(0.0, float(vol_state.get("cur_h", px)) - float(vol_state.get("cur_l", px)))
+            hls.append(prev_hl)
+            if len(hls) > 5:
+                del hls[:-5]
+            vol_state["cur_min"] = cur_min
+            vol_state["cur_h"] = px
+            vol_state["cur_l"] = px
+        else:
+            if cur_min is not None and prev_min is None:
+                vol_state["cur_min"] = cur_min
+            vol_state["cur_h"] = max(float(vol_state.get("cur_h", px)), px)
+            vol_state["cur_l"] = min(float(vol_state.get("cur_l", px)), px)
+
+        curr_hl = max(0.0, float(vol_state["cur_h"]) - float(vol_state["cur_l"]))
+        avg_hl = (sum(hls) / len(hls)) if hls else curr_hl
+        return round(max(avg_hl, curr_hl) * 1.25, 2)
+
+    @staticmethod
     def advance_option_trailing_sl(
         entry_px: float,
         opt_ltp: float,
@@ -2310,12 +2353,15 @@ class UnifiedAITraderStrategy:
         trailed: bool,
         trail_trig_pts: float = 11.0,
         trail_lock_pts: float = 4.0,
+        vol_pts: float = 0.0,
+        tgt_pts: Optional[float] = None,
     ) -> Tuple[float, float, int, bool]:
         """
         Shared 3-stage option trailing stop ladder used by Paper, Live, and OptionTickReplayer:
           Stage 1 (BE): gain >= be_thresh -> lock entry + be_lock
           Stage 2 (Lock): gain >= p2_thresh -> lock entry + p2_lock
           Stage 3 (Peak Trail): gain >= stage3_thresh -> trail peak - peak_trail_dist
+        Gated by projected candle volatility (vol_pts) so TSL does not lock inside normal noise.
         Returns (new_sl_px, new_peak_price, new_trailing_stage, new_trailed).
         """
         new_peak = max(float(peak_price), float(opt_ltp))
@@ -2338,6 +2384,13 @@ class UnifiedAITraderStrategy:
             p2_lock = float(trail_lock_pts)
             peak_trail_dist = max(4.0, round(trail_trig_pts * 0.5, 2))
             stage3_thresh = float(trail_trig_pts) + 10.0
+            if float(trail_trig_pts) >= 20.0:
+                eff_vol = max(round(trail_trig_pts * 0.85, 2), float(vol_pts))
+                max_tgt_cap = float(tgt_pts) if tgt_pts is not None else max(float(trail_trig_pts) + 12.0, 24.0)
+                be_thresh = min(max(be_thresh, max_tgt_cap - 4.0), max(be_thresh, round(eff_vol + be_lock, 2)))
+                p2_thresh = min(max(p2_thresh, max_tgt_cap - 2.0), max(p2_thresh, round(be_thresh + 3.0, 2)))
+                peak_trail_dist = max(peak_trail_dist, round(eff_vol, 2))
+                stage3_thresh = min(max(p2_thresh + 2.0, max_tgt_cap - 1.0), max(round(p2_thresh + 4.0, 2), stage3_thresh))
 
         if new_stage < 1 and gain >= be_thresh:
             new_stage = 1
@@ -2358,6 +2411,7 @@ class UnifiedAITraderStrategy:
     def evaluate_nifty_option_tick(
         pos: Dict[str, Any],
         opt_ltp: float,
+        now: Optional[datetime] = None,
     ) -> Tuple[Optional[str], float, bool]:
         """
         Shared SSOT tick evaluator for NIFTY option positions across Backtest, Paper & Live.
@@ -2368,6 +2422,9 @@ class UnifiedAITraderStrategy:
         prev_stage = int(pos.get("trailing_stage", 0))
         cur_sl = float(pos["sl"])
         cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+        vol_state = pos.setdefault("_tsl_vol_state", {})
+        vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, float(opt_ltp), now=now)
+        tgt_px = float(pos["target"])
         new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
             entry_px=entry_px,
             opt_ltp=float(opt_ltp),
@@ -2377,6 +2434,8 @@ class UnifiedAITraderStrategy:
             trailed=bool(pos.get("trail_active", pos.get("trailed", False))),
             trail_trig_pts=float(NIFTY_STRATEGY_CONFIG.get("opt_trail_pts", 14.0)),
             trail_lock_pts=float(NIFTY_STRATEGY_CONFIG.get("trail_lock_pts", 6.0)),
+            vol_pts=vol_pts,
+            tgt_pts=max(1.0, round(tgt_px - entry_px, 2)),
         )
         pos["peak_price"] = new_peak
         pos["trailing_stage"] = new_stage
@@ -2400,6 +2459,7 @@ class UnifiedAITraderStrategy:
         pos: Dict[str, Any],
         opt_ltp: float,
         cfg: Dict[str, Any],
+        now: Optional[datetime] = None,
     ) -> Tuple[Optional[str], float, bool]:
         """
         Shared SSOT tick evaluator for BSE SENSEX option positions across Paper & Live.
@@ -2422,6 +2482,8 @@ class UnifiedAITraderStrategy:
             prev_stage = int(pos.get("trailing_stage", 0))
             cur_sl = float(pos.get("sl") or max(5.0, entry_px - opt_sl_pts))
             cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+            vol_state = pos.setdefault("_tsl_vol_state", {})
+            vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, float(opt_ltp), now=now)
             new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
                 entry_px=entry_px,
                 opt_ltp=float(opt_ltp),
@@ -2431,6 +2493,8 @@ class UnifiedAITraderStrategy:
                 trailed=bool(pos.get("trail_active", False)),
                 trail_trig_pts=opt_trail_pts,
                 trail_lock_pts=float(cfg.get("trail_lock_pts", 16.0)),
+                vol_pts=vol_pts,
+                tgt_pts=max(1.0, tgt_pts_val),
             )
             pos["peak_price"] = new_peak
             pos["trailing_stage"] = new_stage
