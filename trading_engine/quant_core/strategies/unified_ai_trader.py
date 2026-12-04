@@ -2302,46 +2302,96 @@ class UnifiedAITraderStrategy:
 
     @staticmethod
     @staticmethod
-    def update_option_candle_volatility(
+    def step_option_candle_tsl(
         vol_state: Dict[str, Any],
+        entry_px: float,
         opt_ltp: float,
+        sl_px: float,
+        peak_price: float,
+        trailing_stage: int,
+        trailed: bool,
+        trail_trig_pts: float = 11.0,
+        trail_lock_pts: float = 4.0,
         now: Optional[datetime] = None,
+        tgt_pts: Optional[float] = None,
+        candle_close_px: Optional[float] = None,
         candle_hl: Optional[float] = None,
-    ) -> float:
+    ) -> Tuple[float, float, int, bool]:
         """
-        Track rolling 1-min option candle height (H - L) and return projected
-        next-candle volatility = max(avg_hl_last5, current_bar_hl) * 1.25.
+        Update TSL ONLY when a 1-minute option candle closes (never mid-candle on a raw tick).
+        Uses the closed candle's H-L for volatility projection and closed candle's Close
+        to advance the 3-stage TSL ladder.
         """
         px = float(opt_ltp)
-        if candle_hl is not None:
+        if float(trail_trig_pts) < 20.0:
+            return UnifiedAITraderStrategy.advance_option_trailing_sl(
+                entry_px=entry_px,
+                opt_ltp=px,
+                sl_px=sl_px,
+                peak_price=peak_price,
+                trailing_stage=trailing_stage,
+                trailed=trailed,
+                trail_trig_pts=trail_trig_pts,
+                trail_lock_pts=trail_lock_pts,
+                tgt_pts=tgt_pts,
+            )
+        hls = vol_state.setdefault("recent_hls", [])
+
+        # Explicit closed-candle mode (used by _replay_on_option_candles)
+        if candle_close_px is not None and candle_hl is not None:
             hl = max(0.0, float(candle_hl))
-            hls = vol_state.setdefault("recent_hls", [])
             hls.append(hl)
             if len(hls) > 5:
                 del hls[:-5]
             avg_hl = sum(hls) / len(hls)
-            return round(max(avg_hl, hl) * 1.25, 2)
+            vol_pts = round(max(avg_hl, hl) * 1.25, 2)
+            return UnifiedAITraderStrategy.advance_option_trailing_sl(
+                entry_px=entry_px,
+                opt_ltp=float(candle_close_px),
+                sl_px=sl_px,
+                peak_price=peak_price,
+                trailing_stage=trailing_stage,
+                trailed=trailed,
+                trail_trig_pts=trail_trig_pts,
+                trail_lock_pts=trail_lock_pts,
+                vol_pts=vol_pts,
+                tgt_pts=tgt_pts,
+            )
 
-        hls = vol_state.setdefault("recent_hls", [])
+        # Tick-stream mode: accumulate current forming 1-min candle; advance TSL only on minute rollover
         cur_min = now.strftime("%Y-%m-%d %H:%M") if now is not None else None
         prev_min = vol_state.get("cur_min")
         if cur_min is not None and prev_min is not None and cur_min != prev_min:
             prev_hl = max(0.0, float(vol_state.get("cur_h", px)) - float(vol_state.get("cur_l", px)))
+            prev_c = float(vol_state.get("cur_c", px))
             hls.append(prev_hl)
             if len(hls) > 5:
                 del hls[:-5]
+            avg_hl = sum(hls) / len(hls)
+            vol_pts = round(max(avg_hl, prev_hl) * 1.25, 2)
             vol_state["cur_min"] = cur_min
             vol_state["cur_h"] = px
             vol_state["cur_l"] = px
-        else:
-            if cur_min is not None and prev_min is None:
-                vol_state["cur_min"] = cur_min
-            vol_state["cur_h"] = max(float(vol_state.get("cur_h", px)), px)
-            vol_state["cur_l"] = min(float(vol_state.get("cur_l", px)), px)
+            vol_state["cur_c"] = px
+            return UnifiedAITraderStrategy.advance_option_trailing_sl(
+                entry_px=entry_px,
+                opt_ltp=prev_c,
+                sl_px=sl_px,
+                peak_price=peak_price,
+                trailing_stage=trailing_stage,
+                trailed=trailed,
+                trail_trig_pts=trail_trig_pts,
+                trail_lock_pts=trail_lock_pts,
+                vol_pts=vol_pts,
+                tgt_pts=tgt_pts,
+            )
 
-        curr_hl = max(0.0, float(vol_state["cur_h"]) - float(vol_state["cur_l"]))
-        avg_hl = (sum(hls) / len(hls)) if hls else curr_hl
-        return round(max(avg_hl, curr_hl) * 1.25, 2)
+        if cur_min is not None and prev_min is None:
+            vol_state["cur_min"] = cur_min
+        vol_state["cur_h"] = max(float(vol_state.get("cur_h", px)), px)
+        vol_state["cur_l"] = min(float(vol_state.get("cur_l", px)), px)
+        vol_state["cur_c"] = px
+        return round(float(sl_px), 2), float(peak_price), int(trailing_stage), bool(trailed)
 
     @staticmethod
     def advance_option_trailing_sl(
@@ -2421,11 +2471,11 @@ class UnifiedAITraderStrategy:
         entry_px = float(pos.get("option_premium") or pos["entry_price"])
         prev_stage = int(pos.get("trailing_stage", 0))
         cur_sl = float(pos["sl"])
-        cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+        cur_peak = float(pos.get("peak_price", entry_px))
         vol_state = pos.setdefault("_tsl_vol_state", {})
-        vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, float(opt_ltp), now=now)
         tgt_px = float(pos["target"])
-        new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
+        new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.step_option_candle_tsl(
+            vol_state=vol_state,
             entry_px=entry_px,
             opt_ltp=float(opt_ltp),
             sl_px=cur_sl,
@@ -2434,7 +2484,7 @@ class UnifiedAITraderStrategy:
             trailed=bool(pos.get("trail_active", pos.get("trailed", False))),
             trail_trig_pts=float(NIFTY_STRATEGY_CONFIG.get("opt_trail_pts", 14.0)),
             trail_lock_pts=float(NIFTY_STRATEGY_CONFIG.get("trail_lock_pts", 6.0)),
-            vol_pts=vol_pts,
+            now=now,
             tgt_pts=max(1.0, round(tgt_px - entry_px, 2)),
         )
         pos["peak_price"] = new_peak
@@ -2481,10 +2531,10 @@ class UnifiedAITraderStrategy:
         if load_sync_switches().get("e02_sensex_3stage_trailing", True):
             prev_stage = int(pos.get("trailing_stage", 0))
             cur_sl = float(pos.get("sl") or max(5.0, entry_px - opt_sl_pts))
-            cur_peak = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+            cur_peak = float(pos.get("peak_price", entry_px))
             vol_state = pos.setdefault("_tsl_vol_state", {})
-            vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, float(opt_ltp), now=now)
-            new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.advance_option_trailing_sl(
+            new_sl, new_peak, new_stage, new_trailed = UnifiedAITraderStrategy.step_option_candle_tsl(
+                vol_state=vol_state,
                 entry_px=entry_px,
                 opt_ltp=float(opt_ltp),
                 sl_px=cur_sl,
@@ -2493,7 +2543,7 @@ class UnifiedAITraderStrategy:
                 trailed=bool(pos.get("trail_active", False)),
                 trail_trig_pts=opt_trail_pts,
                 trail_lock_pts=float(cfg.get("trail_lock_pts", 16.0)),
-                vol_pts=vol_pts,
+                now=now,
                 tgt_pts=max(1.0, tgt_pts_val),
             )
             pos["peak_price"] = new_peak

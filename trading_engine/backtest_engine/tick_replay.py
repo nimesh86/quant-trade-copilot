@@ -190,8 +190,8 @@ class OptionTickReplayer:
                 if px <= 0:
                     continue
                 ts_naive_t = ts_tick.replace(tzinfo=None) if getattr(ts_tick, "tzinfo", None) else ts_tick
-                vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(vol_state, px, now=ts_naive_t)
-                sl_px, peak_price, trailing_stage, trailed = self._advance_paper_trailing_sl(
+                sl_px, peak_price, trailing_stage, trailed = UnifiedAITraderStrategy.step_option_candle_tsl(
+                    vol_state=vol_state,
                     entry_px=entry_px,
                     opt_ltp=px,
                     sl_px=sl_px,
@@ -200,7 +200,7 @@ class OptionTickReplayer:
                     trailed=trailed,
                     trail_trig_pts=trail_trig_pts,
                     trail_lock_pts=trail_lock_pts,
-                    vol_pts=vol_pts,
+                    now=ts_naive_t,
                     tgt_pts=tgt_pts,
                 )
                 if px <= sl_px:
@@ -338,30 +338,13 @@ class OptionTickReplayer:
             f"{timeout_minutes}-Min Timeout Exit" if timeout_minutes else "EOD Square-off"
         )
 
-        from trading_engine.core.sync_switches import load_sync_switches
         from trading_engine.quant_core.strategies.unified_ai_trader import UnifiedAITraderStrategy
-        trail_first = bool(load_sync_switches().get("e03_candle_replay_trail_first", True))
         vol_state: Dict[str, Any] = {}
 
         for b in fwd:
             hi = float(b["high"])
             lo = float(b["low"])
-            vol_pts = UnifiedAITraderStrategy.update_option_candle_volatility(
-                vol_state, hi, candle_hl=max(0.0, hi - lo)
-            )
-            if trail_first:
-                sl_px, peak_price, trailing_stage, trailed = self._advance_paper_trailing_sl(
-                    entry_px=entry_px,
-                    opt_ltp=hi,
-                    sl_px=sl_px,
-                    peak_price=peak_price,
-                    trailing_stage=trailing_stage,
-                    trailed=trailed,
-                    trail_trig_pts=trail_trig_pts,
-                    trail_lock_pts=trail_lock_pts,
-                    vol_pts=vol_pts,
-                    tgt_pts=tgt_pts,
-                )
+            cl = float(b["close"])
             if lo <= sl_px:
                 exit_px = sl_px
                 exit_ts = b["dt"]
@@ -372,19 +355,20 @@ class OptionTickReplayer:
                 exit_ts = b["dt"]
                 exit_reason = "Target Hit (Real Candle)"
                 break
-            if not trail_first:
-                sl_px, peak_price, trailing_stage, trailed = self._advance_paper_trailing_sl(
-                    entry_px=entry_px,
-                    opt_ltp=hi,
-                    sl_px=sl_px,
-                    peak_price=peak_price,
-                    trailing_stage=trailing_stage,
-                    trailed=trailed,
-                    trail_trig_pts=trail_trig_pts,
-                    trail_lock_pts=trail_lock_pts,
-                    vol_pts=vol_pts,
-                    tgt_pts=tgt_pts,
-                )
+            sl_px, peak_price, trailing_stage, trailed = UnifiedAITraderStrategy.step_option_candle_tsl(
+                vol_state=vol_state,
+                entry_px=entry_px,
+                opt_ltp=cl,
+                sl_px=sl_px,
+                peak_price=peak_price,
+                trailing_stage=trailing_stage,
+                trailed=trailed,
+                trail_trig_pts=trail_trig_pts,
+                trail_lock_pts=trail_lock_pts,
+                tgt_pts=tgt_pts,
+                candle_close_px=cl,
+                candle_hl=max(0.0, hi - lo),
+            )
 
         if exit_ts <= en_dt:
             exit_ts = en_dt + timedelta(seconds=45)
