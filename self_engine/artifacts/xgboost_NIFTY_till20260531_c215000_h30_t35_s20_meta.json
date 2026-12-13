@@ -1,0 +1,149 @@
+{
+  "model_type": "xgboost",
+  "symbol": "NIFTY",
+  "till_date": "2026-05-31",
+  "requested_candles": 215000,
+  "actual_start": "2024-01-25 14:26:00",
+  "actual_end": "2026-05-29 15:28:00",
+  "horizon": 30,
+  "min_move": 35.0,
+  "sl_move": 20.0,
+  "class_weight": "none",
+  "best_iteration": 171,
+  "best_score": 0.8608987359873168,
+  "total_bars": 215000,
+  "train_bars": 150470,
+  "val_bars": 32221,
+  "test_bars": 32250,
+  "purged_train": 30,
+  "purged_val": 29,
+  "ambiguity_stats": {
+    "valid_bars": 215421,
+    "call_same_bar_ambig": 26,
+    "put_same_bar_ambig": 32,
+    "both_same_bar_ambig": 7,
+    "any_ambig_pct": 0.024
+  },
+  "train_accuracy": 0.5955,
+  "val_accuracy": 0.628,
+  "val_metrics": {
+    "accuracy": 0.628,
+    "min_class_precision": 0.2339,
+    "call_put_recall_gap": 0.0334,
+    "thresholds": {
+      "0.40": {
+        "call_prec": 0.0588,
+        "call_sigs": 17,
+        "put_prec": 0.3015,
+        "put_sigs": 136,
+        "combined_prec": 0.2745,
+        "combined_sigs": 153,
+        "coverage_pct": 0.47
+      },
+      "0.45": {
+        "call_prec": 0.0,
+        "call_sigs": 2,
+        "put_prec": 0.0,
+        "put_sigs": 1,
+        "combined_prec": 0.0,
+        "combined_sigs": 3,
+        "coverage_pct": 0.01
+      },
+      "0.48": {
+        "call_prec": null,
+        "call_sigs": 0,
+        "put_prec": null,
+        "put_sigs": 0,
+        "combined_prec": null,
+        "combined_sigs": 0,
+        "coverage_pct": 0.0
+      },
+      "0.55": {
+        "call_prec": null,
+        "call_sigs": 0,
+        "put_prec": null,
+        "put_sigs": 0,
+        "combined_prec": null,
+        "combined_sigs": 0,
+        "coverage_pct": 0.0
+      }
+    },
+    "calibration": [
+      {
+        "range": "0.35-0.40",
+        "pred_avg": 0.3722,
+        "actual": 0.2641,
+        "count": 640
+      },
+      {
+        "range": "0.40-0.45",
+        "pred_avg": 0.4154,
+        "actual": 0.28,
+        "count": 150
+      },
+      {
+        "range": "0.45-0.50",
+        "pred_avg": 0.459,
+        "actual": 0.0,
+        "count": 3
+      }
+    ]
+  },
+  "test_metrics": {},
+  "scorecard": {
+    "high_conf_048_precision": null,
+    "high_conf_055_precision": null
+  },
+  "features": [
+    "ret_1",
+    "ret_3",
+    "ret_5",
+    "ret_15",
+    "ema9_dist_pct",
+    "ema20_dist_pct",
+    "ema50_dist_pct",
+    "ema9_20_spread_pct",
+    "ema20_50_spread_pct",
+    "ema9_slope_3",
+    "ema20_slope_5",
+    "rsi_14",
+    "macd_line_pct",
+    "macd_hist_pct",
+    "atr_14_pct",
+    "adx_14",
+    "plus_di",
+    "minus_di",
+    "body_ratio",
+    "upper_wick_ratio",
+    "lower_wick_ratio",
+    "range_pct",
+    "dist_day_open_pct",
+    "pos_in_day_range",
+    "dist_high_20_pct",
+    "dist_low_20_pct",
+    "minute_of_day",
+    "vwap_dist_pct",
+    "ema_5m_dist_pct",
+    "ema_15m_dist_pct",
+    "ema_60m_dist_pct",
+    "rsi_5m",
+    "rsi_15m",
+    "rsi_slope_3",
+    "adx_slope_5",
+    "dist_day_high_pct",
+    "dist_day_low_pct",
+    "chop_14",
+    "range_to_atr",
+    "consec_dir_bars",
+    "vol_ratio_20",
+    "bb_width_20",
+    "bb_pos_20",
+    "dist_swing_high_60_pct",
+    "dist_swing_low_60_pct",
+    "ema_align_score",
+    "orb_15m_pos",
+    "supertrend_5m_dir"
+  ],
+  "trained_at": "2026-12-11T20:20:50",
+  "model_filename": "xgboost_NIFTY_till20260531_c215000_h30_t35_s20.joblib"
+}
