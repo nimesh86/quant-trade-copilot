@@ -26,6 +26,8 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 import time
 import json
 import asyncio
+import threading
+from collections import deque
 from datetime import datetime, timezone, time as dtime
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -78,6 +80,7 @@ unregister_contract_client = _cdm.unregister_contract_client
 get_available_expiries     = _cdm.get_available_expiries
 get_option_chain_data      = _cdm.get_option_chain_data
 push_to_price_bus          = _cdm.push_to_price_bus
+get_live_price_from_bus    = _cdm.get_live_price_from_bus
 get_all_subscribed_symbols = _cdm.get_all_subscribed_symbols
 get_contract_clients       = _cdm.get_contract_clients
 get_all_live_prices        = _cdm.get_all_live_prices
@@ -177,33 +180,15 @@ PAPER_STATE_FILE = Path(__file__).resolve().parent / "paper_trades_state.json"
 
 
 def is_market_open_now() -> bool:
-    """Returns True if NSE market is currently in active trading hours (09:15 - 15:30 IST Mon-Fri)."""
-    try:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo("Asia/Kolkata")
-    except Exception:
-        from datetime import timezone, timedelta
-        tz = timezone(timedelta(hours=5, minutes=30))
-    now = datetime.now(tz)
-    if now.weekday() >= 5:  # Saturday or Sunday
-        return False
-    market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
-    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
-    return market_open <= now <= market_close
+    """Returns True if NSE market is currently in active trading hours (09:15 - 15:30 IST on trading days)."""
+    from trading_engine.core.trading_calendar import is_market_open as _cal_is_market_open
+    return _cal_is_market_open(segment="NSE Cash")
 
 
 def is_pre_market_today() -> bool:
-    """Returns True if today is a weekday and current time is before 09:15 AM IST."""
-    try:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo("Asia/Kolkata")
-    except Exception:
-        from datetime import timezone, timedelta
-        tz = timezone(timedelta(hours=5, minutes=30))
-    now = datetime.now(tz)
-    if now.weekday() >= 5:
-        return False
-    return now.time() < dtime(9, 15)
+    """Returns True if current time is before 09:15 AM IST on a valid trading day."""
+    from trading_engine.core.trading_calendar import is_pre_market as _cal_is_pre_market
+    return _cal_is_pre_market()
 
 
 # Engine State Container
@@ -324,46 +309,59 @@ state = EngineState()
 
 
 def build_option_chain_data(spot: float, underlying: str = "NIFTY") -> Dict[str, Any]:
-    """Generates real-time 11-strike option chain centered around dynamic ATM for the requested index."""
+    """Builds 11-strike option chain around dynamic ATM using real option chain data."""
     try:
         from trading_engine.config import get_index_spec
     except ImportError:
         from config import get_index_spec
 
     spec = get_index_spec(underlying)
-    gap = float(spec.get("strike_gap", 50))
-    atm_strike = int(round(spot / gap) * gap)
-    strikes = [atm_strike + int(i * gap) for i in range(-5, 6)]
+    oc = get_option_chain_data(
+        underlying=underlying,
+        spot_price=spot,
+        fetch_broker_quotes=False,
+        allow_synthetic_fallback=True,
+    )
+    raw_chain = oc.get("chain") or []
+    atm_strike = oc.get("atm_strike") or int(round(spot / float(spec.get("strike_gap", 50))) * float(spec.get("strike_gap", 50)))
+
+    # Narrow to ATM ± 5 strikes cleanly for compact dashboard view
+    if len(raw_chain) > 11:
+        mid = min(range(len(raw_chain)), key=lambda idx: abs(float(raw_chain[idx].get("strike", 0)) - atm_strike))
+        raw_chain = raw_chain[max(0, mid - 5):min(len(raw_chain), mid + 6)]
+
     chain_rows = []
-    for s in strikes:
-        dist = s - spot
-        call_iv = round(12.5 + abs(dist) * 0.004, 2)
-        call_delta = round(max(0.05, min(0.95, 0.50 - (dist / (gap * 8.0)))), 2)
-        call_ltp = round(max(5.0, (gap * 3.2) - (dist * 0.55)), 2)
-        call_oi = int(max(1000, 45000 - abs(dist) * 45))
-
-        put_iv = round(13.2 + abs(dist) * 0.004, 2)
-        put_delta = round(max(-0.95, min(-0.05, -0.50 - (dist / (gap * 8.0)))), 2)
-        put_ltp = round(max(5.0, (gap * 3.2) + (dist * 0.55)), 2)
-        put_oi = int(max(1000, 42000 - abs(dist) * 40))
-
+    for row in raw_chain:
+        stk = row.get("strike", 0)
+        c_leg = row.get("call") or {}
+        p_leg = row.get("put") or {}
         chain_rows.append({
-            "strike": s,
-            "is_atm": (s == atm_strike),
-            "call_ltp": call_ltp,
-            "call_iv": call_iv,
-            "call_delta": call_delta,
-            "call_oi": call_oi,
-            "put_ltp": put_ltp,
-            "put_iv": put_iv,
-            "put_delta": put_delta,
-            "put_oi": put_oi,
+            "strike": stk,
+            "is_atm": bool(row.get("is_atm", stk == atm_strike)),
+            "expiry": oc.get("expiry"),
+            "call_contract": c_leg.get("symbol") or c_leg.get("display_name"),
+            "call_quote_timestamp": c_leg.get("quote_timestamp"),
+            "call_ltp": c_leg.get("ltp") or 0.0,
+            "call_iv": c_leg.get("iv") or 0.0,
+            "call_delta": c_leg.get("delta") or 0.0,
+            "call_oi": c_leg.get("oi") or 0,
+            "call_volume": c_leg.get("volume") or 0,
+            "call_source": c_leg.get("data_source", "LIVE"),
+            "put_contract": p_leg.get("symbol") or p_leg.get("display_name"),
+            "put_quote_timestamp": p_leg.get("quote_timestamp"),
+            "put_ltp": p_leg.get("ltp") or 0.0,
+            "put_iv": p_leg.get("iv") or 0.0,
+            "put_delta": p_leg.get("delta") or 0.0,
+            "put_oi": p_leg.get("oi") or 0,
+            "put_volume": p_leg.get("volume") or 0,
+            "put_source": p_leg.get("data_source", "LIVE"),
         })
     return {
         "underlying": spec.get("display_name", underlying),
         "spot": round(spot, 2),
         "atm_strike": atm_strike,
-        "chain": chain_rows
+        "expiry": oc.get("expiry"),
+        "chain": chain_rows,
     }
 
 
@@ -898,7 +896,11 @@ async def get_prediction():
 
 
 @app.get("/api/candles")
-async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[str] = Query(None)):
+async def get_candles(
+    limit: int = Query(375, ge=10, le=1000),
+    date: Optional[str] = Query(None),
+    symbol: str = Query("NIFTY"),
+):
     """Returns 1-minute spot candles for the requested date (or active session) with markers."""
     if state.mode == "simulation" and state.simulation_active and not date:
         return {
@@ -917,12 +919,22 @@ async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[st
         now_ist = datetime.now(tz_kolkata)
         today_str = now_ist.strftime("%Y-%m-%d")
 
+        from trading_engine.core.trading_calendar import is_trading_day as _cal_is_trading_day
         target_date = date.strip() if date and len(date.strip()) == 10 else None
-        is_weekday = now_ist.weekday() < 5
+        is_weekday = _cal_is_trading_day(now_ist.date())
         resolved_date = target_date or today_str
 
         def _fetch_nifty_candles_for_session(target_d: str):
-            sym_list = ['NIFTY-I', 'NIFTY', 'NIFTY 50']
+            req_sym = (symbol or "NIFTY").strip().upper()
+            _sym_aliases = {
+                "SENSEX": ["SENSEX", "BSESEN", "BSE SENSEX"],
+                "BANKNIFTY": ["BANKNIFTY", "NIFTY BANK"],
+                "CRUDEOIL": ["CRUDEOIL", "CRUDEOIL-I"],
+                "GOLD": ["GOLD", "GOLDM"],
+            }
+            sym_list = _sym_aliases.get(req_sym, ["NIFTY", "NIFTY 50"] if req_sym == "NIFTY" else [req_sym])
+            start_ts = f"{target_d} 00:00:00+05:30"
+            end_ts = f"{target_d} 23:59:59+05:30"
             is_pg = getattr(state.db_engine.dialect, "name", "") == "postgresql"
             with state.db_engine.connect() as conn:
                 for s in sym_list:
@@ -931,9 +943,11 @@ async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[st
                             SELECT timestamp, open, high, low, close, volume 
                             FROM minute_candles 
                             WHERE symbol = :sym
-                              AND (timestamp AT TIME ZONE 'Asia/Kolkata')::date = :d
+                              AND timestamp >= :start_ts
+                              AND timestamp <= :end_ts
                             ORDER BY timestamp ASC
                         """)
+                        res_df = pd.read_sql(q_s, conn, params={"sym": s, "start_ts": start_ts, "end_ts": end_ts})
                     else:
                         q_s = text("""
                             SELECT timestamp, open, high, low, close, volume 
@@ -942,54 +956,69 @@ async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[st
                               AND date(timestamp) = :d
                             ORDER BY timestamp ASC
                         """)
-                    res_df = pd.read_sql(q_s, conn, params={"sym": s, "d": target_d})
+                        res_df = pd.read_sql(q_s, conn, params={"sym": s, "d": target_d})
                     if not res_df.empty:
                         return res_df
 
-                # Fallback to tick_data
+                # Fallback to tick_data with indexed timestamp range (never mix multiple symbols in one bucket)
                 try:
-                    if is_pg:
-                        q_t = text("""
-                            SELECT 
-                                date_trunc('minute', timestamp) AS timestamp,
-                                (array_agg(price ORDER BY timestamp ASC))[1] AS open,
-                                MAX(price) AS high,
-                                MIN(price) AS low,
-                                (array_agg(price ORDER BY timestamp DESC))[1] AS close,
-                                CASE WHEN MAX(volume) > MIN(volume) THEN MAX(volume) - MIN(volume) ELSE COUNT(*) END AS volume
-                            FROM tick_data
-                            WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I')
-                              AND (timestamp AT TIME ZONE 'Asia/Kolkata')::date = :d
-                              AND (timestamp AT TIME ZONE 'Asia/Kolkata')::time >= '09:15:00'
-                              AND (timestamp AT TIME ZONE 'Asia/Kolkata')::time <= '15:30:00'
-                            GROUP BY date_trunc('minute', timestamp)
-                            ORDER BY timestamp ASC
-                        """)
-                        res_df = pd.read_sql(q_t, conn, params={"d": target_d})
-                    else:
-                        q_t = text("""
-                            SELECT timestamp, price, volume
-                            FROM tick_data
-                            WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I')
-                              AND date(timestamp) = :d
-                            ORDER BY timestamp ASC
-                        """)
-                        raw_df = pd.read_sql(q_t, conn, params={"d": target_d})
-                        if not raw_df.empty:
-                            raw_df["ts_dt"] = pd.to_datetime(raw_df["timestamp"])
-                            res = raw_df.set_index("ts_dt").resample("1min").agg({
-                                "price": ["first", "max", "min", "last"],
-                                "volume": lambda x: int(x.max() - x.min()) if (len(x) > 0 and x.max() > x.min()) else len(x)
-                            }).dropna()
-                            res.columns = ["open", "high", "low", "close", "volume"]
-                            res["timestamp"] = res.index
-                            res_df = res.reset_index(drop=True)[["timestamp", "open", "high", "low", "close", "volume"]]
+                    for s in sym_list:
+                        if is_pg:
+                            q_t = text("""
+                                SELECT 
+                                    date_trunc('minute', timestamp) AS timestamp,
+                                    (array_agg(price ORDER BY timestamp ASC))[1] AS open,
+                                    MAX(price) AS high,
+                                    MIN(price) AS low,
+                                    (array_agg(price ORDER BY timestamp DESC))[1] AS close,
+                                    CASE WHEN MAX(volume) > MIN(volume) THEN MAX(volume) - MIN(volume) ELSE COUNT(*) END AS volume
+                                FROM tick_data
+                                WHERE symbol = :sym
+                                  AND timestamp >= :start_ts
+                                  AND timestamp <= :end_ts
+                                  AND (timestamp AT TIME ZONE 'Asia/Kolkata')::time >= '09:15:00'
+                                  AND (timestamp AT TIME ZONE 'Asia/Kolkata')::time <= '15:30:00'
+                                GROUP BY date_trunc('minute', timestamp)
+                                ORDER BY timestamp ASC
+                            """)
+                            res_df = pd.read_sql(q_t, conn, params={"sym": s, "start_ts": start_ts, "end_ts": end_ts})
                         else:
-                            res_df = pd.DataFrame()
-                    if not res_df.empty:
-                        return res_df
+                            q_t = text("""
+                                SELECT timestamp, price, volume
+                                FROM tick_data
+                                WHERE symbol = :sym
+                                  AND date(timestamp) = :d
+                                ORDER BY timestamp ASC
+                            """)
+                            raw_df = pd.read_sql(q_t, conn, params={"sym": s, "d": target_d})
+                            if not raw_df.empty:
+                                raw_df["ts_dt"] = pd.to_datetime(raw_df["timestamp"])
+                                res = raw_df.set_index("ts_dt").resample("1min").agg({
+                                    "price": ["first", "max", "min", "last"],
+                                    "volume": lambda x: int(x.max() - x.min()) if (len(x) > 0 and x.max() > x.min()) else len(x)
+                                }).dropna()
+                                res.columns = ["open", "high", "low", "close", "volume"]
+                                res["timestamp"] = res.index
+                                res_df = res.reset_index(drop=True)[["timestamp", "open", "high", "low", "close", "volume"]]
+                            else:
+                                res_df = pd.DataFrame()
+                        if not res_df.empty:
+                            return res_df
                 except Exception as e:
                     print(f"Error fetching tick_data fallback in get_candles: {e}", flush=True)
+
+            # Fallback to BacktestFeeder archive/parquet for historical dates (e.g. SENSEX, CRUDEOIL, GOLD)
+            try:
+                from trading_engine.backtest_engine.feeder import BacktestFeeder
+                feeder_df = BacktestFeeder().load_spot_candles(req_sym, target_d, target_d)
+                if feeder_df is not None and not feeder_df.empty:
+                    if "timestamp" not in feeder_df.columns and "datetime" in feeder_df.columns:
+                        feeder_df["timestamp"] = feeder_df["datetime"]
+                    if "volume" not in feeder_df.columns:
+                        feeder_df["volume"] = 0
+                    return feeder_df[["timestamp", "open", "high", "low", "close", "volume"]]
+            except Exception as e:
+                print(f"Error fetching BacktestFeeder fallback in get_candles: {e}", flush=True)
 
             return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
 
@@ -998,14 +1027,14 @@ async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[st
             if target_date == today_str and is_pre_market_today():
                 df = pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
             else:
-                df = _fetch_nifty_candles_for_session(target_date)
+                df = await asyncio.to_thread(_fetch_nifty_candles_for_session, target_date)
         else:
             if is_weekday and is_pre_market_today():
                 resolved_date = today_str
                 df = pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
             else:
                 resolved_date = today_str
-                df = _fetch_nifty_candles_for_session(today_str)
+                df = await asyncio.to_thread(_fetch_nifty_candles_for_session, today_str)
                 if df.empty:
                     try:
                         is_pg = getattr(state.db_engine.dialect, "name", "") == "postgresql"
@@ -1013,22 +1042,18 @@ async def get_candles(limit: int = Query(375, ge=10, le=1000), date: Optional[st
                             if is_pg:
                                 q_latest = text("""
                                     SELECT d FROM (
-                                        SELECT DISTINCT (timestamp AT TIME ZONE 'Asia/Kolkata')::date as d
-                                        FROM minute_candles
-                                        WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50')
-                                        UNION
-                                        SELECT DISTINCT (timestamp AT TIME ZONE 'Asia/Kolkata')::date as d
-                                        FROM tick_data
-                                        WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I')
+                                        (SELECT (timestamp AT TIME ZONE 'Asia/Kolkata')::date as d FROM minute_candles WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50') ORDER BY timestamp DESC LIMIT 1)
+                                        UNION ALL
+                                        (SELECT (timestamp AT TIME ZONE 'Asia/Kolkata')::date as d FROM tick_data WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I') ORDER BY timestamp DESC LIMIT 1)
                                     ) combined
                                     ORDER BY d DESC LIMIT 1
                                 """)
                             else:
                                 q_latest = text("""
                                     SELECT d FROM (
-                                        SELECT DISTINCT date(timestamp) as d FROM minute_candles WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50')
-                                        UNION
-                                        SELECT DISTINCT date(timestamp) as d FROM tick_data WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I')
+                                        (SELECT date(timestamp) as d FROM minute_candles WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50') ORDER BY timestamp DESC LIMIT 1)
+                                        UNION ALL
+                                        (SELECT date(timestamp) as d FROM tick_data WHERE symbol IN ('NIFTY', 'NIFTY 50', 'NIFTY-I') ORDER BY timestamp DESC LIMIT 1)
                                     ) combined ORDER BY d DESC LIMIT 1
                                 """)
                             latest_row = conn.execute(q_latest).fetchone()
@@ -1472,6 +1497,38 @@ async def exit_paper_trading_active_trade(payload: Dict[str, Any] = Body(default
     return res
 
 
+@app.post("/api/paper/modify-target")
+@app.post("/api/paper/modify")
+async def modify_paper_trading_target(payload: Dict[str, Any] = Body(default={})):
+    """Modifies Target and/or Stop Loss for the active paper position."""
+    trade_id = payload.get("trade_id")
+    target = payload.get("target") or payload.get("new_target")
+    sl = payload.get("sl") or payload.get("new_sl")
+    entry_price = payload.get("entry_price") or payload.get("new_entry_price") or payload.get("entry_rate")
+    res = paper_daemon.modify_active_trade(trade_id=trade_id, new_target=target, new_sl=sl, new_entry_price=entry_price)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Modification failed."))
+    try:
+        await broadcast_paper_full_state()
+    except Exception:
+        pass
+    return res
+
+
+@app.post("/api/paper/trade/edit")
+async def edit_paper_closed_trade(payload: Dict[str, Any] = Body(default={})):
+    """Edits a closed paper trade (entry/exit time, prices, charges, reason)."""
+    trade_id = payload.get("trade_id") or payload.get("id")
+    res = paper_daemon.edit_closed_trade(trade_id=trade_id, updates=payload)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Edit failed."))
+    try:
+        await broadcast_paper_full_state()
+    except Exception:
+        pass
+    return res
+
+
 @app.get("/api/paper/config")
 async def get_paper_trading_config():
     """Returns paper trading configuration (strategy, capital, blocked slots, trades/day)."""
@@ -1489,17 +1546,55 @@ async def update_paper_trading_config(payload: Dict[str, Any] = Body(...)):
     return res
 
 
+@app.get("/api/paper/funds")
+async def get_paper_funds():
+    """Returns immutable paper trading fund ledger & per-segment Capital Gain/Loss summary."""
+    return paper_daemon.get_fund_summary()
+
+
+@app.post("/api/paper/funds")
+async def adjust_paper_funds(payload: Dict[str, Any] = Body(...)):
+    """Records an immutable Add Fund / Withdraw Fund transaction for Paper Trading."""
+    try:
+        res = paper_daemon.adjust_funds(
+            segment=str(payload.get("segment", "index")),
+            action=str(payload.get("action", "")),
+            amount=float(payload.get("amount", 0.0)),
+            note=str(payload.get("note", "")),
+        )
+        try:
+            await broadcast_paper_full_state()
+        except Exception:
+            pass
+        return {"status": "ok", **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/paper/reset")
 async def reset_paper_trading_account(payload: Dict[str, Any] = Body(default={})):
-    """Resets paper account balance to initial capital and clears logs with segregated funds."""
+    """Resets paper account balance to initial capital and clears logs with segregated 3-segment funds."""
     eq_cap = float(payload.get("equity_capital", payload.get("stock_capital", payload.get("capital", 20000.0))))
     comm_cap = float(payload.get("commodity_capital", payload.get("crude_capital", 50000.0)))
-    paper_daemon.reset_state(equity_capital=eq_cap, commodity_capital=comm_cap)
+    gold_cap = float(payload.get("gold_capital", 50000.0))
+    paper_daemon.reset_state(equity_capital=eq_cap, commodity_capital=comm_cap, gold_capital=gold_cap)
     try:
         await broadcast_paper_full_state()
     except Exception:
         pass
     return paper_daemon.get_full_state()
+
+
+@app.post("/api/paper/reset-pause")
+async def reset_paper_pause(payload: Dict[str, Any] = Body(default={})):
+    """Resets the dynamic cooling pause and consecutive loss streak."""
+    segment = payload.get("segment", "all")
+    res = paper_daemon.reset_pause(segment=segment)
+    try:
+        await broadcast_paper_full_state()
+    except Exception:
+        pass
+    return {"status": "success", "result": res, "state": paper_daemon.get_full_state()}
 
 
 @app.get("/api/paper/candles")
@@ -1523,6 +1618,8 @@ async def get_paper_candles(
         canon = "CRUDEOIL"
     elif "NATURALGAS" in combined_str or "NATGAS" in combined_str:
         canon = "NATURALGAS"
+    elif "GOLD" in combined_str:
+        canon = "GOLD"
     elif "BANKNIFTY" in combined_str:
         canon = "BANKNIFTY"
     elif "SENSEX" in combined_str:
@@ -1617,7 +1714,39 @@ async def get_paper_candles(
                 "source": "paper_daemon_memory"
             }
 
-    # 3. Fallback to Historical Archive CSVs
+    # 3. CRUDEOIL Unified Loader (TimescaleDB tick_data + Last 3 Days CSV + 3-Year Archive)
+    if canon == "CRUDEOIL":
+        try:
+            from trading_engine.backtest_engine.ai_trader_engine import AITraderBacktestEngine
+            df_cr = await asyncio.to_thread(AITraderBacktestEngine.load_crude_candles, target_date, target_date, 0)
+            if not df_cr.empty:
+                day_cr = df_cr[df_cr["datetime"].astype(str).str.startswith(target_date)]
+                if not day_cr.empty:
+                    cr_bars = []
+                    for _, r in day_cr.iterrows():
+                        ts = str(r["datetime"])
+                        t_str = ts.split(" ")[1][:5] if " " in ts else ts[:5]
+                        cr_bars.append({
+                            "time": t_str,
+                            "timestamp": ts,
+                            "open": round(float(r["open"]), 2),
+                            "high": round(float(r["high"]), 2),
+                            "low": round(float(r["low"]), 2),
+                            "close": round(float(r["close"]), 2),
+                            "volume": int(r.get("volume", 0) or 0)
+                        })
+                    return {
+                        "symbol": canon,
+                        "contract": req_contract or canon,
+                        "date": target_date,
+                        "num_candles": len(cr_bars),
+                        "candles": cr_bars,
+                        "source": "crude_unified_loader"
+                    }
+        except Exception as ce:
+            logger.debug(f"CRUDE unified candle loader fallback: {ce}")
+
+    # 4. Fallback to Historical Archive CSVs
     csv_file = None
     if canon == "CRUDEOIL":
         csv_file = PROJECT_ROOT / "data" / "historical" / "CRUDEOIL_1min_3years.csv"
@@ -1735,12 +1864,1092 @@ async def paper_websocket_endpoint(ws: WebSocket):
         unregister_paper_client(ws)
 
 
+# ── Dashboard Performance Calendar & Heatmap API (with Immutable Past-Day Cache) ──
+_PAST_DAILY_PNL_CACHE: Dict[str, Dict[str, Any]] = {}
+
+@app.get("/api/dashboard/calendar")
+async def get_dashboard_calendar(source: str = "live", year: Optional[int] = None):
+    """
+    Returns aggregated daily P&L and metrics for the Dashboard Calendar & Heatmap views.
+    Older data (< today) is permanently cached in memory to ensure fast responses and zero server load.
+    Only data from 2026-11-17 onward is considered.
+    Includes rich analytics: cumulative equity curve, daily breakdown, segment stats, and trade outcomes.
+    """
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    req_year = year or datetime.now().year
+    min_date = "2026-11-17"
+
+    days_data: Dict[str, Dict[str, Any]] = {}
+    cached_hits = 0
+
+    if source.lower() == "paper":
+        raw_trades = list(paper_daemon.trade_history)
+    else:
+        # Live trades from daemon
+        raw_trades = list(live_trade_daemon.trade_history)
+
+    # Filter strictly >= 2026-11-17 and requested year
+    filtered_trades = []
+    for t in raw_trades:
+        d = t.get("date") or (t.get("entry_time") or today_str)[:10]
+        if d >= min_date and d.startswith(str(req_year)):
+            filtered_trades.append(t)
+
+    # Group trades by date
+    trades_by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for t in filtered_trades:
+        d = t.get("date") or (t.get("entry_time") or today_str)[:10]
+        trades_by_date.setdefault(d, []).append(t)
+
+    for d_str in sorted(trades_by_date.keys()):
+        cache_key = f"{source}_{d_str}"
+        # Check cache for past dates
+        if d_str < today_str and cache_key in _PAST_DAILY_PNL_CACHE:
+            days_data[d_str] = _PAST_DAILY_PNL_CACHE[cache_key]
+            cached_hits += 1
+            continue
+
+        day_trades = trades_by_date[d_str]
+        day_net = round(sum(float(t.get("net", 0.0) or t.get("net_pnl", 0.0) or t.get("pnl", 0.0) or 0.0) for t in day_trades), 2)
+        day_gross = round(sum(float(t.get("gross", 0.0) or t.get("gross_pnl", 0.0) or 0.0) for t in day_trades), 2)
+        day_charges = round(sum(float(t.get("charges", 0.0) or t.get("total_charges", 0.0) or 0.0) for t in day_trades), 2)
+        wins = sum(1 for t in day_trades if float(t.get("net", 0.0) or t.get("net_pnl", 0.0) or t.get("pnl", 0.0) or 0.0) > 0)
+        losses = sum(1 for t in day_trades if float(t.get("net", 0.0) or t.get("net_pnl", 0.0) or t.get("pnl", 0.0) or 0.0) < 0)
+        cnt = len(day_trades)
+        wr = round((wins / cnt) * 100.0, 1) if cnt > 0 else 0.0
+
+        day_agg = {
+            "date": d_str,
+            "net": day_net,
+            "gross": day_gross,
+            "charges": day_charges,
+            "trades": cnt,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": wr
+        }
+
+        # Cache past dates permanently
+        if d_str < today_str:
+            _PAST_DAILY_PNL_CACHE[cache_key] = day_agg
+
+        days_data[d_str] = day_agg
+
+    tot_net = round(sum(v["net"] for v in days_data.values()), 2)
+    tot_gross = round(sum(v["gross"] for v in days_data.values()), 2)
+    tot_charges = round(sum(v["charges"] for v in days_data.values()), 2)
+    tot_trades = sum(v["trades"] for v in days_data.values())
+    tot_wins = sum(v["wins"] for v in days_data.values())
+    tot_losses = sum(v["losses"] for v in days_data.values())
+    tot_wr = round((tot_wins / tot_trades) * 100.0, 1) if tot_trades > 0 else 0.0
+
+    # Calculate Profit Factor
+    gross_win_sum = sum(v["gross"] for v in days_data.values() if v["gross"] > 0)
+    gross_loss_sum = abs(sum(v["gross"] for v in days_data.values() if v["gross"] < 0))
+    profit_factor = round(gross_win_sum / gross_loss_sum, 2) if gross_loss_sum > 0 else (99.0 if tot_wins > 0 else 0.0)
+
+    # Cumulative equity curve
+    equity_curve = []
+    cum = 0.0
+    for d_str in sorted(days_data.keys()):
+        cum = round(cum + days_data[d_str]["net"], 2)
+        equity_curve.append({
+            "date": d_str,
+            "daily_pnl": days_data[d_str]["net"],
+            "cumulative_pnl": cum
+        })
+
+    # Segment breakdown
+    segment_map: Dict[str, Dict[str, Any]] = {}
+    for t in filtered_trades:
+        sym = (t.get("symbol") or "NIFTY").upper()
+        if "CRUDE" in sym:
+            seg = "CRUDEOIL"
+        elif "BANK" in sym:
+            seg = "BANKNIFTY"
+        elif "SENSEX" in sym or "BSESEN" in sym:
+            seg = "SENSEX"
+        elif "GOLD" in sym:
+            seg = "GOLD"
+        else:
+            seg = "NIFTY"
+
+        if seg not in segment_map:
+            segment_map[seg] = {"trades": 0, "net": 0.0, "wins": 0}
+        net_val = float(t.get("net", 0.0) or t.get("net_pnl", 0.0) or t.get("pnl", 0.0) or 0.0)
+        segment_map[seg]["trades"] += 1
+        segment_map[seg]["net"] = round(segment_map[seg]["net"] + net_val, 2)
+        if net_val > 0:
+            segment_map[seg]["wins"] += 1
+
+    # Outcome breakdown
+    outcome_map = {"TARGET": 0, "TRAILING_SL": 0, "STOP_LOSS": 0, "OTHER": 0}
+    for t in filtered_trades:
+        r = (t.get("reason") or t.get("exit_reason") or "").upper()
+        if "TARGET" in r:
+            outcome_map["TARGET"] += 1
+        elif "TRAILING" in r or "TRAIL" in r:
+            outcome_map["TRAILING_SL"] += 1
+        elif "STOP" in r or "SL" in r:
+            outcome_map["STOP_LOSS"] += 1
+        else:
+            outcome_map["OTHER"] += 1
+
+    # Normalized sorted trades list (newest first)
+    sorted_trades = []
+    for t in sorted(filtered_trades, key=lambda x: f"{x.get('date', '')} {x.get('entry_time', '')}", reverse=True):
+        sorted_trades.append({
+            "id": t.get("id") or t.get("trade_id") or "",
+            "date": t.get("date") or (t.get("entry_time", "")[:10]),
+            "entry_time": t.get("entry_time") or "--",
+            "exit_time": t.get("exit_time") or "--",
+            "symbol": t.get("symbol") or "NIFTY",
+            "contract": t.get("contract") or t.get("symbol") or "NIFTY ATM",
+            "trend": (t.get("trend") or ("BEARISH" if "PE" in str(t.get("contract", "")) else "BULLISH")).upper(),
+            "strategy": t.get("strategy") or "Dual XGBoost + Macro",
+            "entry_price": float(t.get("entry_price") or t.get("entry_rate") or 0.0),
+            "exit_price": float(t.get("exit_price") or t.get("exit_rate") or 0.0),
+            "points": float(t.get("points") or t.get("points_gained") or 0.0),
+            "lots": int(t.get("lots") or 1),
+            "units": int(t.get("units") or t.get("quantity") or 65),
+            "gross": float(t.get("gross") or t.get("gross_pnl") or 0.0),
+            "charges": float(t.get("charges") or t.get("total_charges") or 0.0),
+            "net": float(t.get("net") or t.get("net_pnl") or 0.0),
+            "reason": t.get("reason") or t.get("exit_reason") or "TARGET"
+        })
+
+
+
+    return {
+        "status": "ok",
+        "source": source.lower(),
+        "today": today_str,
+        "year": req_year,
+        "min_date": min_date,
+        "total_pnl": tot_net,
+        "total_gross": tot_gross,
+        "total_charges": tot_charges,
+        "total_trades": tot_trades,
+        "wins": tot_wins,
+        "losses": tot_losses,
+        "win_rate": tot_wr,
+        "profit_factor": profit_factor,
+        "days": days_data,
+        "equity_curve": equity_curve,
+        "segment_breakdown": segment_map,
+        "outcome_breakdown": outcome_map,
+        "trades": sorted_trades,
+        "cached_past_days": cached_hits
+    }
+
+
+@app.get("/api/dashboard/trades")
+async def get_dashboard_trades(source: str = "live", date: Optional[str] = None):
+    """Returns granular closed trades list for Dashboard table, starting strictly from 2026-11-17."""
+    cal_res = await get_dashboard_calendar(source=source)
+    trades = cal_res.get("trades", [])
+    if date:
+        trades = [t for t in trades if t.get("date") == date.strip()]
+    return {
+        "status": "ok",
+        "source": source.lower(),
+        "date_filter": date or "all",
+        "total_trades": len(trades),
+        "trades": trades
+    }
+
+
+# ── Screener & Gemini AI Stock Analysis Endpoints ─────────────────────────
+
+# Known NSE F&O Securities in Ban Period (Open Interest exceeds 95% of MWPL)
+_ACTIVE_FO_BAN_LIST = {
+    "HINDCOPPER", "GNFC", "MANAPPURAM", "BALRAMCHIN", "PEL", "DELTACORP",
+    "CANFINHOME", "BIOCON", "RBLBANK", "BANDHANBNK", "NATIONALUM"
+}
+
+# Distressed / Non-Compliant Z-Group Equities (BSE Group Z / NSE Series BZ, BE, SZ, T2T)
+_Z_GROUP_STOCKS = {
+    "RCOM", "GTLINFRA", "JAIPRAKASH", "UNITECH", "VIJIFIN", "ROLLT",
+    "SINTEX", "HDIL", "SEPC", "BALLARPUR", "IVRCLINFRA", "JPINFRATEC"
+}
+
+def is_stock_in_fo_ban(symbol: str, stock_data: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    Returns True if stock is currently banned from fresh F&O positions by NSE
+    (Open Interest exceeds 95% of Market Wide Position Limit - MWPL).
+    """
+    sym = (symbol or "").upper().strip()
+    if sym in _ACTIVE_FO_BAN_LIST:
+        return True
+    if stock_data:
+        if stock_data.get("is_fo_ban") is True:
+            return True
+        if float(stock_data.get("mwpl_percent", 0.0)) >= 95.0:
+            return True
+    return False
+
+
+def is_stock_in_z_group(symbol: str, stock_data: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    Returns True if stock belongs to BSE Group Z or NSE Series BZ/BE/SZ/Z
+    (Companies non-compliant with listing regulations, trade-to-trade 100% margin, zero F&O).
+    """
+    sym = (symbol or "").upper().strip()
+    if sym in _Z_GROUP_STOCKS:
+        return True
+    if stock_data:
+        if stock_data.get("is_z_group") is True:
+            return True
+        grp = str(stock_data.get("listing_group") or stock_data.get("group") or "").upper().strip()
+        series = str(stock_data.get("series") or "").upper().strip()
+        if grp == "Z" or series in ("Z", "BZ", "BE", "SZ", "IL"):
+            return True
+    return False
+
+
+_SCREENER_UNIVERSE = [
+    # ── Budget F&O Tier (Under ₹250) ──────────────────────────────────────────
+    {
+        "symbol": "TATASTEEL",
+        "name": "Tata Steel Ltd",
+        "sector": "Metal",
+        "price_tier": "under250",
+        "fno_lot_size": 5500,
+        "ltp": 154.20,
+        "change_pct": 0.45,
+        "volume_surge": 0.42,
+        "rsi": 58.2,
+        "ema_status": "EMA 9 > 21 > 50 Bullish Alignment",
+        "buyer_strength": 75,
+        "pre_breakout_setup": "Bollinger Squeeze (3D) + Volume Dry-Up",
+        "pivot_resistance": 156.00,
+        "dist_to_pivot": "-1.1%",
+        "recommended_call": "155 CE @ ₹3.80",
+        "option_lot_margin": "₹20,900",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 93,
+        "possibility_score": 93,
+        "news_catalyst": "European steel spread expansion + FII block deal accumulation.",
+        "gemini_thesis": "Severe volatility compression inside Keltner channel with volume dry-up to 0.42x on dips. Consolidating 1.1% below ₹156 multi-week resistance; primed for an explosive expansion."
+    },
+    {
+        "symbol": "PNB",
+        "name": "Punjab National Bank",
+        "sector": "Banking",
+        "price_tier": "under250",
+        "fno_lot_size": 8000,
+        "ltp": 106.40,
+        "change_pct": 0.60,
+        "volume_surge": 0.48,
+        "rsi": 57.5,
+        "ema_status": "EMA 9 > 21 Bullish Golden Cross",
+        "buyer_strength": 72,
+        "pre_breakout_setup": "Ascending Base Coil (Higher Lows)",
+        "pivot_resistance": 108.50,
+        "dist_to_pivot": "-1.9%",
+        "recommended_call": "107.5 CE @ ₹2.65",
+        "option_lot_margin": "₹21,200",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 91,
+        "possibility_score": 91,
+        "news_catalyst": "Credit growth accelerates 16.5% YoY; gross NPA ratio declines to 5-year low.",
+        "gemini_thesis": "Quiet institutional accumulation above ₹105 support with ascending higher lows. Downward volume dried up significantly prior to the ₹108.50 ceiling test."
+    },
+    {
+        "symbol": "CANBK",
+        "name": "Canara Bank",
+        "sector": "Banking",
+        "price_tier": "under250",
+        "fno_lot_size": 6750,
+        "ltp": 102.80,
+        "change_pct": 0.35,
+        "volume_surge": 0.39,
+        "rsi": 56.4,
+        "ema_status": "EMA 9 > 21 Bullish Alignment",
+        "buyer_strength": 70,
+        "pre_breakout_setup": "Volume Dry-Up (-61%) Near Resistance",
+        "pivot_resistance": 104.50,
+        "dist_to_pivot": "-1.6%",
+        "recommended_call": "105 CE @ ₹2.40",
+        "option_lot_margin": "₹16,200",
+        "signal": "ACCUMULATE",
+        "ai_confidence": 89,
+        "possibility_score": 89,
+        "news_catalyst": "PSU banking sector re-rating + FPI net buying under SEBI shareholding disclosures.",
+        "gemini_thesis": "Low volatility accumulation pattern with seller depletion. POC firmly established at ₹101.80 offering solid downside cushion."
+    },
+    {
+        "symbol": "BHEL",
+        "name": "Bharat Heavy Electricals Ltd",
+        "sector": "Infrastructure",
+        "price_tier": "under250",
+        "fno_lot_size": 5250,
+        "ltp": 228.50,
+        "change_pct": 0.80,
+        "volume_surge": 0.52,
+        "rsi": 61.2,
+        "ema_status": "Supertrend Bullish Flip",
+        "buyer_strength": 78,
+        "pre_breakout_setup": "Cup & Handle Handle Squeeze",
+        "pivot_resistance": 232.00,
+        "dist_to_pivot": "-1.5%",
+        "recommended_call": "230 CE @ ₹5.80",
+        "option_lot_margin": "₹30,450",
+        "signal": "STRONG BUY",
+        "ai_confidence": 94,
+        "possibility_score": 94,
+        "news_catalyst": "L1 bidder status for ₹4,000 Cr NTPC thermal power equipment supply contract.",
+        "gemini_thesis": "Classic Cup & Handle handle compression with tight daily ranges. Order book visibility at all-time high provides strong catalyst for breakout above ₹232."
+    },
+    {
+        "symbol": "SAIL",
+        "name": "Steel Authority of India Ltd",
+        "sector": "Metal",
+        "price_tier": "under250",
+        "fno_lot_size": 8000,
+        "ltp": 119.60,
+        "change_pct": 0.25,
+        "volume_surge": 0.38,
+        "rsi": 55.8,
+        "ema_status": "Golden Cross Alignment",
+        "buyer_strength": 68,
+        "pre_breakout_setup": "Bollinger Squeeze (4D) Consolidation",
+        "pivot_resistance": 121.50,
+        "dist_to_pivot": "-1.5%",
+        "recommended_call": "120 CE @ ₹3.10",
+        "option_lot_margin": "₹24,800",
+        "signal": "ACCUMULATE",
+        "ai_confidence": 88,
+        "possibility_score": 88,
+        "news_catalyst": "Debottlenecking capex approved by board; infrastructure steel consumption rising.",
+        "gemini_thesis": "Four consecutive days of Bollinger Band squeeze inside Keltner band. Energy coiling tightly between ₹118 and ₹121."
+    },
+    {
+        "symbol": "ONGC",
+        "name": "Oil & Natural Gas Corp Ltd",
+        "sector": "Energy",
+        "price_tier": "under250",
+        "fno_lot_size": 3850,
+        "ltp": 248.80,
+        "change_pct": 0.50,
+        "volume_surge": 0.45,
+        "rsi": 57.0,
+        "ema_status": "EMA 9 > 21 > 50 Bullish",
+        "buyer_strength": 71,
+        "pre_breakout_setup": "Pre-Breakout Contraction Base",
+        "pivot_resistance": 252.00,
+        "dist_to_pivot": "-1.2%",
+        "recommended_call": "250 CE @ ₹5.20",
+        "option_lot_margin": "₹20,020",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 90,
+        "possibility_score": 90,
+        "news_catalyst": "Crude oil realization steady at $74/bbl; KG basin production ramping up.",
+        "gemini_thesis": "Higher lows formation along the rising 21 EMA. Low volume absorption at ₹247 suggests institutional buyers are readying for ₹252 push."
+    },
+
+    # ── Mid F&O Tier (₹250 - ₹500) ─────────────────────────────────────────────
+    {
+        "symbol": "BEL",
+        "name": "Bharat Electronics Ltd",
+        "sector": "Infrastructure",
+        "price_tier": "250to500",
+        "fno_lot_size": 2850,
+        "ltp": 292.40,
+        "change_pct": 0.95,
+        "volume_surge": 0.55,
+        "rsi": 63.5,
+        "ema_status": "EMA 9 > 21 > 50 Bullish Alignment",
+        "buyer_strength": 80,
+        "pre_breakout_setup": "Multi-Week VCP Contraction",
+        "pivot_resistance": 296.00,
+        "dist_to_pivot": "-1.2%",
+        "recommended_call": "295 CE @ ₹6.50",
+        "option_lot_margin": "₹18,525",
+        "signal": "STRONG BUY",
+        "ai_confidence": 95,
+        "possibility_score": 95,
+        "news_catalyst": "Defense Ministry orders cross ₹76,000 Cr milestone with strong execution timeline.",
+        "gemini_thesis": "Exceptional Volatility Contraction Pattern (VCP) with 3 progressively tighter contractions. Volume contracted on pullbacks; poised for multi-month high breakout above ₹296."
+    },
+    {
+        "symbol": "ITC",
+        "name": "ITC Ltd",
+        "sector": "FMCG",
+        "price_tier": "250to500",
+        "fno_lot_size": 1600,
+        "ltp": 482.40,
+        "change_pct": 0.30,
+        "volume_surge": 0.40,
+        "rsi": 56.4,
+        "ema_status": "Base Reversal Pattern",
+        "buyer_strength": 68,
+        "pre_breakout_setup": "Base Reversal Compression",
+        "pivot_resistance": 486.00,
+        "dist_to_pivot": "-0.7%",
+        "recommended_call": "485 CE @ ₹7.40",
+        "option_lot_margin": "₹11,840",
+        "signal": "ACCUMULATE",
+        "ai_confidence": 87,
+        "possibility_score": 87,
+        "news_catalyst": "Hotels demerger regulatory approvals in final stage; stable tax policy outlook.",
+        "gemini_thesis": "Tight double bottom compression at ₹478 with lower shadow rejections. Resting 0.7% below ₹486 neckline."
+    },
+    {
+        "symbol": "PFC",
+        "name": "Power Finance Corporation Ltd",
+        "sector": "Banking",
+        "price_tier": "250to500",
+        "fno_lot_size": 1300,
+        "ltp": 464.20,
+        "change_pct": 0.85,
+        "volume_surge": 0.50,
+        "rsi": 60.8,
+        "ema_status": "EMA 9 > 21 Bullish",
+        "buyer_strength": 74,
+        "pre_breakout_setup": "Ascending Triangle Squeeze",
+        "pivot_resistance": 470.00,
+        "dist_to_pivot": "-1.2%",
+        "recommended_call": "470 CE @ ₹9.80",
+        "option_lot_margin": "₹12,740",
+        "signal": "STRONG BUY",
+        "ai_confidence": 92,
+        "possibility_score": 92,
+        "news_catalyst": "Renewable energy loan disbursements jump 28% YoY; net NPAs drop to lowest in decade.",
+        "gemini_thesis": "Ascending triangle pattern with rising trendline support. Resistance at ₹470 tested three times with decreasing sell volume."
+    },
+
+    # ── Large-Cap F&O Tier (> ₹500) ───────────────────────────────────────────
+    {
+        "symbol": "TATAMOTORS",
+        "name": "Tata Motors Ltd",
+        "sector": "Auto",
+        "price_tier": "above500",
+        "fno_lot_size": 550,
+        "ltp": 812.50,
+        "change_pct": 0.90,
+        "volume_surge": 0.58,
+        "rsi": 64.2,
+        "ema_status": "Supertrend Bullish Flip",
+        "buyer_strength": 81,
+        "pre_breakout_setup": "Consolidation Coil Breakout",
+        "pivot_resistance": 820.00,
+        "dist_to_pivot": "-0.9%",
+        "recommended_call": "820 CE @ ₹14.50",
+        "option_lot_margin": "₹7,975",
+        "signal": "STRONG BUY",
+        "ai_confidence": 96,
+        "possibility_score": 96,
+        "news_catalyst": "JLR free cash flow forecast upgraded; commercial vehicle fleet renewal contracts.",
+        "gemini_thesis": "Multi-week accumulation coil resting right at ₹812 with higher lows. Institutional buy orders absorbing all available limit offers at resistance."
+    },
+    {
+        "symbol": "SBIN",
+        "name": "State Bank of India",
+        "sector": "Banking",
+        "price_tier": "above500",
+        "fno_lot_size": 750,
+        "ltp": 845.80,
+        "change_pct": 0.40,
+        "volume_surge": 0.46,
+        "rsi": 61.5,
+        "ema_status": "EMA 9 > 21 > 50 Bullish Alignment",
+        "buyer_strength": 73,
+        "pre_breakout_setup": "Channel Resistance Pre-Breakout",
+        "pivot_resistance": 852.00,
+        "dist_to_pivot": "-0.7%",
+        "recommended_call": "850 CE @ ₹13.20",
+        "option_lot_margin": "₹9,900",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 91,
+        "possibility_score": 91,
+        "news_catalyst": "Retail loan book expands 15.2%; return on equity crosses 19% threshold.",
+        "gemini_thesis": "Quiet consolidation tightly pinned under ₹852. Negative volume dried up to 46% of 20-day average."
+    },
+    {
+        "symbol": "ICICIBANK",
+        "name": "ICICI Bank Ltd",
+        "sector": "Banking",
+        "price_tier": "above500",
+        "fno_lot_size": 700,
+        "ltp": 1294.60,
+        "change_pct": 0.65,
+        "volume_surge": 0.52,
+        "rsi": 65.0,
+        "ema_status": "Strong Bullish Expansion",
+        "buyer_strength": 78,
+        "pre_breakout_setup": "ORB Pre-Breakout Coil",
+        "pivot_resistance": 1305.00,
+        "dist_to_pivot": "-0.8%",
+        "recommended_call": "1300 CE @ ₹19.50",
+        "option_lot_margin": "₹13,650",
+        "signal": "STRONG BUY",
+        "ai_confidence": 95,
+        "possibility_score": 95,
+        "news_catalyst": "Net interest margins exceed consensus forecasts; foreign institutions net buyers.",
+        "gemini_thesis": "Clean pre-breakout structure with +78% buyer delta dominance. Testing key ₹1,305 all-time high resistance with shrinking sell volume."
+    },
+    {
+        "symbol": "RELIANCE",
+        "name": "Reliance Industries Ltd",
+        "sector": "Energy",
+        "price_tier": "above500",
+        "fno_lot_size": 250,
+        "ltp": 1328.40,
+        "change_pct": 0.55,
+        "volume_surge": 0.49,
+        "rsi": 62.5,
+        "ema_status": "EMA 9 > 21 > 50 Bullish Alignment",
+        "buyer_strength": 76,
+        "pre_breakout_setup": "Multi-Week Range Squeeze",
+        "pivot_resistance": 1340.00,
+        "dist_to_pivot": "-0.8%",
+        "recommended_call": "1340 CE @ ₹22.00",
+        "option_lot_margin": "₹5,500",
+        "signal": "STRONG BUY",
+        "ai_confidence": 94,
+        "possibility_score": 94,
+        "news_catalyst": "Telecom ARPU tariff revision flow-through + retail margin expansion.",
+        "gemini_thesis": "Multi-week accumulation coil resting at ₹1,328. Institutional limit bids absorbing offers; energy coiling for a push to ₹1,365."
+    },
+    {
+        "symbol": "INFY",
+        "name": "Infosys Ltd",
+        "sector": "IT",
+        "price_tier": "above500",
+        "fno_lot_size": 400,
+        "ltp": 1928.30,
+        "change_pct": 0.70,
+        "volume_surge": 0.50,
+        "rsi": 62.0,
+        "ema_status": "EMA 9 > 21 > 50 Bullish Alignment",
+        "buyer_strength": 73,
+        "pre_breakout_setup": "Cup & Handle Handle Coil",
+        "pivot_resistance": 1945.00,
+        "dist_to_pivot": "-0.8%",
+        "recommended_call": "1940 CE @ ₹26.00",
+        "option_lot_margin": "₹10,400",
+        "signal": "STRONG BUY",
+        "ai_confidence": 92,
+        "possibility_score": 92,
+        "news_catalyst": "Mega cloud deal renewal with European financial conglomerate.",
+        "gemini_thesis": "Textbook Cup & Handle handle compression above ₹1,910 support. Delivery volume dry-up on pullbacks confirms accumulation."
+    },
+    {
+        "symbol": "SUNPHARMA",
+        "name": "Sun Pharmaceutical Industries",
+        "sector": "Pharma",
+        "price_tier": "above500",
+        "fno_lot_size": 350,
+        "ltp": 1845.00,
+        "change_pct": 0.40,
+        "volume_surge": 0.45,
+        "rsi": 58.0,
+        "ema_status": "EMA 9 > 21 Bullish",
+        "buyer_strength": 67,
+        "pre_breakout_setup": "High-Tight Flag Compression",
+        "pivot_resistance": 1860.00,
+        "dist_to_pivot": "-0.8%",
+        "recommended_call": "1860 CE @ ₹24.50",
+        "option_lot_margin": "₹8,575",
+        "signal": "ACCUMULATE",
+        "ai_confidence": 88,
+        "possibility_score": 88,
+        "news_catalyst": "USFDA approval for novel dermatological formulation with market exclusivity.",
+        "gemini_thesis": "High-tight bull flag consolidation breaking out on hourly charts. Specialty pipeline growth supports breakout."
+    },
+    {
+        "symbol": "TCS",
+        "name": "Tata Consultancy Services Ltd",
+        "sector": "IT",
+        "price_tier": "above500",
+        "fno_lot_size": 175,
+        "ltp": 4215.50,
+        "change_pct": 0.60,
+        "volume_surge": 0.48,
+        "rsi": 61.0,
+        "ema_status": "EMA 9 > 21 Golden Crossover",
+        "buyer_strength": 72,
+        "pre_breakout_setup": "Ascending Triangle Near Highs",
+        "pivot_resistance": 4240.00,
+        "dist_to_pivot": "-0.5%",
+        "recommended_call": "4250 CE @ ₹48.00",
+        "option_lot_margin": "₹8,400",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 91,
+        "possibility_score": 91,
+        "news_catalyst": "Large banking technology transformation contract win in North America.",
+        "gemini_thesis": "Ascending triangle compression backed by foreign institutional buying and positive delta expansion across IT sector."
+    },
+
+    # ── Test Fixtures for Regulatory Exclusion Gating ─────────────────────────
+    # 1. Banned F&O Stock (MWPL > 95% - Must be strictly avoided & excluded by screener)
+    {
+        "symbol": "HINDCOPPER",
+        "name": "Hindustan Copper Ltd",
+        "sector": "Metal",
+        "price_tier": "under250",
+        "fno_lot_size": 2650,
+        "ltp": 242.10,
+        "change_pct": 1.20,
+        "volume_surge": 1.85,
+        "rsi": 64.0,
+        "ema_status": "EMA 9 > 21 Bullish",
+        "buyer_strength": 68,
+        "pre_breakout_setup": "Ascending Triangle",
+        "pivot_resistance": 248.0,
+        "dist_to_pivot": "-2.4%",
+        "recommended_call": "245 CE @ ₹8.20",
+        "option_lot_margin": "₹21,730",
+        "signal": "PRE-BREAKOUT BUY",
+        "ai_confidence": 88,
+        "possibility_score": 88,
+        "is_fo_ban": True,
+        "mwpl_percent": 97.4,
+        "listing_group": "EQ",
+        "series": "EQ",
+        "is_z_group": False,
+        "news_catalyst": "Copper demand surge on global EV grid transition.",
+        "gemini_thesis": "Copper spot rally driving speculative OI buildup."
+    },
+    # 2. Distressed Z-Group Stock (BSE Group Z / NSE Series BZ - Must be strictly avoided & excluded)
+    {
+        "symbol": "RCOM",
+        "name": "Reliance Communications Ltd",
+        "sector": "Infrastructure",
+        "price_tier": "under250",
+        "fno_lot_size": 0,
+        "ltp": 1.85,
+        "change_pct": -4.80,
+        "volume_surge": 0.10,
+        "rsi": 32.0,
+        "ema_status": "Bearish Breakdown",
+        "buyer_strength": 15,
+        "pre_breakout_setup": "Distressed Bottom Coil",
+        "pivot_resistance": 2.20,
+        "dist_to_pivot": "-18.9%",
+        "recommended_call": "None (No Derivatives)",
+        "option_lot_margin": "N/A",
+        "signal": "REJECTED - Z GROUP",
+        "ai_confidence": 10,
+        "possibility_score": 10,
+        "is_fo_ban": False,
+        "mwpl_percent": 0.0,
+        "listing_group": "Z",
+        "series": "BZ",
+        "is_z_group": True,
+        "news_catalyst": "Insolvency debt resolution hearings under NCLT.",
+        "gemini_thesis": "Distressed penny stock in liquidation."
+    }
+]
+
+
+@app.get("/api/screener/stocks")
+async def get_screener_stocks(
+    sector: Optional[str] = None,
+    price_tier: Optional[str] = None,
+    setup: Optional[str] = None,
+    signal: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    refresh: Optional[bool] = Query(False)
+):
+    """
+    Returns list of screened Indian F&O equities identified for upward momentum.
+    Uses the institutional ScreenerEngine for parallel technical, news, and option analysis.
+    STRICT REGULATORY COMPLIANCE GATING:
+    - Automatically avoids and filters out any security currently in the NSE F&O Ban Period (MWPL > 95%).
+    - Automatically avoids and filters out any security belonging to BSE/NSE Z Group or BZ/BE/SZ/T2T series.
+    """
+    from trading_engine.screener import screener_engine
+    scan_res = await screener_engine.run_market_scan(force=bool(refresh))
+    all_stocks = scan_res.get("stocks", [])
+
+    stocks = list(all_stocks)
+    if sector and sector.lower() not in ("all", ""):
+        sec_list = [sec.strip().lower() for sec in sector.split(",") if sec.strip()]
+        stocks = [s for s in stocks if s.get("sector", "").lower() in sec_list]
+    if price_tier and price_tier.lower() not in ("all", ""):
+        stocks = [s for s in stocks if s.get("price_tier", "").lower() == price_tier.lower()]
+    if min_price is not None:
+        stocks = [s for s in stocks if float(s.get("ltp", 0)) >= min_price]
+    if max_price is not None and max_price < 5000:
+        stocks = [s for s in stocks if float(s.get("ltp", 0)) <= max_price]
+    if setup and setup.lower() not in ("all", ""):
+        s_lower = setup.lower()
+        if s_lower == "squeeze":
+            stocks = [s for s in stocks if "squeeze" in s.get("pre_breakout_setup", "").lower()]
+        elif s_lower == "pivot":
+            stocks = [s for s in stocks if abs(float(str(s.get("dist_to_pivot", "0")).replace("%", "").replace("+", ""))) <= 1.5]
+        elif s_lower == "surge":
+            stocks = [s for s in stocks if s.get("buyer_strength", 0) >= 72]
+        elif s_lower == "strong":
+            stocks = [s for s in stocks if s.get("possibility_score", 0) >= 90]
+    if signal and signal.lower() not in ("all", ""):
+        stocks = [s for s in stocks if s.get("signal", "").lower() == signal.lower()]
+
+    budget_count = sum(1 for s in all_stocks if s.get("price_tier") == "under250" or float(s.get("ltp", 0)) < 250)
+    squeeze_count = sum(1 for s in all_stocks if "squeeze" in s.get("pre_breakout_setup", "").lower())
+    top_pick = all_stocks[0] if all_stocks else None
+
+    return {
+        "status": "ok",
+        "timestamp": scan_res.get("timestamp", datetime.now().isoformat()),
+        "total_scanned": scan_res.get("total_scanned", len(all_stocks)),
+        "total_matched": len(stocks),
+        "excluded_ban_count": scan_res.get("excluded_ban_count", 0),
+        "excluded_z_group_count": scan_res.get("excluded_z_group_count", 0),
+        "excluded_ban_symbols": scan_res.get("excluded_ban_symbols", []),
+        "excluded_z_symbols": scan_res.get("excluded_z_symbols", []),
+        "regulatory_status": scan_res.get("regulatory_status", {
+            "fo_ban_filter_active": True,
+            "z_group_filter_active": True,
+            "excluded_ban_stocks": [],
+            "excluded_z_stocks": []
+        }),
+        "budget_count": budget_count,
+        "squeeze_count": squeeze_count,
+        "top_pick": top_pick,
+        "stocks": stocks
+    }
+
+
+@app.post("/api/screener/ai-analyze")
+async def analyze_stock_with_gemini(payload: Dict[str, Any] = Body(default={})):
+    """
+    Performs institutional Gemini AI analysis on a screened stock to validate upward momentum.
+    Uses real Gemini 3.8 Flash API when GEMINI_API_KEY is configured in KeyVault/environment,
+    with institutional quantitative rule engine fallback.
+    """
+    from trading_engine.screener import screener_engine
+    symbol = (payload.get("symbol") or "RELIANCE").upper().strip()
+    return await screener_engine.analyze_stock_deep_dive(symbol)
+
+
+@app.get("/api/screener/tracked")
+async def get_tracked_recommendations():
+    """
+    Returns active tracked recommendations, immutable history performance ledger, and aggregate KPIs.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    return recommendations_store.get_all()
+
+
+@app.post("/api/screener/track")
+async def track_stock_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """
+    Locks and registers a new active recommendation from screened stock data.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    from trading_engine.screener import screener_engine
+    
+    stock = payload.get("stock")
+    symbol = payload.get("symbol")
+    custom_horizon = int(payload.get("custom_horizon_days", 5))
+
+    if not stock and symbol:
+        scan_res = screener_engine.get_latest_results()
+        for s in scan_res.get("stocks", []):
+            if s.get("symbol") == symbol.upper():
+                stock = s
+                break
+
+    if not stock:
+        raise HTTPException(status_code=400, detail="Stock metadata or valid symbol is required to track.")
+
+    rec = recommendations_store.track_recommendation(stock, custom_horizon_days=custom_horizon)
+    return {"status": "ok", "recommendation": rec}
+
+
+@app.post("/api/screener/evaluate")
+async def evaluate_tracked_recommendations():
+    """
+    Evaluates all active recommendations against current market prices and timeline.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    res = recommendations_store.evaluate_all()
+    return {"status": "ok", "data": res}
+
+
+@app.post("/api/screener/reanalyze")
+async def reanalyze_tracked_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """
+    Runs AI and order flow re-analysis for an active recommendation to flag anomalies and harvest fresh news.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    rec_id = payload.get("rec_id")
+    if not rec_id:
+        raise HTTPException(status_code=400, detail="rec_id is required.")
+    rec = recommendations_store.reanalyze_recommendation(rec_id)
+    return {"status": "ok", "recommendation": rec}
+
+
+@app.post("/api/screener/close")
+async def close_tracked_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """
+    Manually closes an active recommendation and moves it to the history performance ledger.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    rec_id = payload.get("rec_id")
+    reason = payload.get("reason", "MANUAL_EXIT")
+    exit_stock = payload.get("exit_stock")
+    exit_opt = payload.get("exit_option")
+
+    if not rec_id:
+        raise HTTPException(status_code=400, detail="rec_id is required.")
+
+    rec = recommendations_store.close_recommendation(
+        rec_id=rec_id,
+        reason=reason,
+        exit_stock=exit_stock,
+        exit_option=exit_opt
+    )
+    return {"status": "ok", "recommendation": rec}
+
+
+@app.post("/api/screener/untrack")
+async def untrack_tracked_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """
+    Untracks an active recommendation without recording it to closed history.
+    """
+    from trading_engine.screener.recommendations_store import recommendations_store
+    symbol_or_id = payload.get("symbol") or payload.get("rec_id")
+    if not symbol_or_id:
+        raise HTTPException(status_code=400, detail="symbol or rec_id is required.")
+    ok = recommendations_store.untrack_recommendation(symbol_or_id)
+    return {"status": "ok", "untracked": ok}
+
+
+@app.post("/api/screener/refresh-symbol")
+async def refresh_screener_symbol(payload: Dict[str, Any] = Body(default={})):
+    """
+    Refreshes the live spot quote and recommended option strike/premium for a single stock or index.
+    """
+    sym = payload.get("symbol")
+    if not sym:
+        raise HTTPException(status_code=400, detail="symbol is required.")
+    from trading_engine.screener import screener_engine
+    from trading_engine.screener.recommendations_store import recommendations_store
+
+    updated = await screener_engine.refresh_single_symbol(sym)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Could not refresh symbol {sym}")
+
+    active_rec = None
+    try:
+        recommendations_store.evaluate_all({sym: updated["ltp"]})
+        all_recs = recommendations_store.get_all()
+        for r in all_recs.get("active", []):
+            if r.get("symbol") == sym:
+                active_rec = r
+                break
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "symbol": sym,
+        "stock": updated,
+        "updated_stock": updated,
+        "active_rec": active_rec,
+        "active_recommendation": active_rec
+    }
+
+
+async def run_screener_scheduler():
+    """
+    Background scheduler for autonomous pre-market stock screening:
+    - Triggers initial scan on boot if not already present.
+    - Every 60 seconds, checks if current IST time matches the configured auto_scan_time (08:45 AM).
+    - If 08:45 AM IST on weekday, executes an autonomous market scan and caches results.
+    """
+    from trading_engine.screener import screener_engine
+    await asyncio.sleep(5)  # Wait for boot completion
+    try:
+        if not screener_engine.get_latest_results().get("stocks"):
+            logger.info("ScreenerScheduler: Bootstrapping initial pre-breakout stock scan...")
+            await screener_engine.run_market_scan(force=False)
+    except Exception as e:
+        logger.warning(f"ScreenerScheduler initial scan error: {e}")
+
+    last_triggered_date = None
+    while True:
+        try:
+            await asyncio.sleep(60)
+            cfg = app_config_manager.get_config().screener
+            if not cfg.auto_scan_enabled:
+                continue
+
+            from datetime import timezone, timedelta
+            ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+            today_str = ist_now.strftime("%Y-%m-%d")
+
+            # Weekdays only (0=Mon, 4=Fri)
+            if ist_now.weekday() > 4:
+                continue
+
+            target_time = (cfg.auto_scan_time or "08:45").strip()
+            cur_time_str = ist_now.strftime("%H:%M")
+
+            if cur_time_str == target_time and last_triggered_date != today_str:
+                logger.info(f"ScreenerScheduler: Triggering autonomous pre-market scan at {cur_time_str} IST...")
+                await screener_engine.run_market_scan(force=True)
+                last_triggered_date = today_str
+                logger.info("ScreenerScheduler: Autonomous 08:45 AM pre-market scan completed successfully.")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"ScreenerScheduler loop error: {e}")
+
+
+
+# ── Screener Configuration & KeyVault Endpoints ───────────────────────────────
+
+@app.get("/api/screener/config")
+async def get_screener_config():
+    """
+    Returns active screener configuration parameters and KeyVault status of Gemini API key.
+    Raw API keys are NEVER returned to prevent leakage.
+    """
+    from dataclasses import asdict
+    from trading_engine.core.keyvault import get_gemini_credentials
+    cfg = app_config_manager.get_config().screener
+    gemini_vault = get_gemini_credentials()
+    return {
+        "status": "ok",
+        "screener": asdict(cfg),
+        "gemini_vault": gemini_vault
+    }
+
+
+@app.post("/api/screener/config")
+async def update_screener_config(payload: Dict[str, Any] = Body(...)):
+    """
+    Updates screener configuration and saves Gemini API Key securely to KeyVault.
+    Zero-leakage: raw API key is stored in encrypted KeyVault, never in flat JSON.
+    """
+    from dataclasses import asdict
+    from trading_engine.core.keyvault import set_gemini_api_key, get_gemini_credentials
+
+    # 1. Update Gemini API Key in KeyVault if passed (and not placeholder)
+    if "gemini_api_key" in payload:
+        raw_key = str(payload.get("gemini_api_key") or "").strip()
+        if raw_key and "..." not in raw_key:
+            set_gemini_api_key(raw_key)
+        elif raw_key == "":
+            set_gemini_api_key("")
+
+    # 2. Extract screener parameters
+    scr_data = payload.get("screener", payload)
+    # Strip sensitive key from json persistence
+    scr_clean = {k: v for k, v in scr_data.items() if k != "gemini_api_key"}
+
+    app_config_manager.update({"screener": scr_clean})
+    active_cfg = app_config_manager.get_config().screener
+
+    return {
+        "status": "ok",
+        "message": "Screener configuration & KeyVault updated successfully",
+        "screener": asdict(active_cfg),
+        "gemini_vault": get_gemini_credentials()
+    }
+
+
+@app.post("/api/screener/test-gemini")
+async def test_gemini_connection(payload: Dict[str, Any] = Body(default={})):
+    """
+    Tests live connectivity and quota with Google Gemini API using KeyVault credentials.
+    Returns latency and active model verification.
+    """
+    import time
+    from trading_engine.core.keyvault import get_secret
+    from trading_engine.core.credentials import SecretKey
+
+    # Check key from payload first (if testing unsaved key in UI), else KeyVault
+    test_key = (payload.get("gemini_api_key") or "").strip()
+    if not test_key or "..." in test_key:
+        test_key = get_secret(SecretKey.GEMINI_API_KEY) or get_secret("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+    if not test_key:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Gemini API Key is not configured in KeyVault."}
+        )
+
+    model = payload.get("model") or app_config_manager.get_config().screener.gemini_model or "gemini-3.8-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={test_key}"
+
+    start_t = time.perf_counter()
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "contents": [{"parts": [{"text": "Ping test. Respond with only: OK"}]}],
+                    "generationConfig": {"temperature": 0.0, "maxOutputTokens": 10}
+                }
+            )
+            elapsed = time.perf_counter() - start_t
+            if resp.status_code == 200:
+                return {
+                    "status": "ok",
+                    "message": f"Successfully connected to Gemini API ({model})",
+                    "latency_ms": int(round(elapsed * 1000)),
+                    "model": model
+                }
+            else:
+                err_text = resp.text
+                try:
+                    err_json = resp.json()
+                    err_text = err_json.get("error", {}).get("message", resp.text)
+                except Exception:
+                    pass
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "message": f"Gemini API returned error: {err_text}"}
+                )
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": f"Connection to Gemini API failed: {str(e)}"}
+        )
+
+
+@app.post("/api/screener/config/reset")
+async def reset_screener_config():
+    """Resets screener configuration to recommended defaults."""
+    from dataclasses import asdict
+    from trading_engine.core.keyvault import get_gemini_credentials
+    from trading_engine.core.app_config import ScreenerConfig
+    app_config_manager.update({"screener": asdict(ScreenerConfig())})
+    return {
+        "status": "ok",
+        "message": "Screener configuration reset to defaults",
+        "screener": asdict(app_config_manager.get_config().screener),
+        "gemini_vault": get_gemini_credentials()
+    }
+
+
+
 # ── Live Trading Autonomous Endpoints ─────────────────────────────────────
 
 @app.get("/api/live/state")
 async def get_live_trading_state():
     """Returns current active live trade, summary, arming status, and subtabs."""
     return live_trade_daemon.get_state()
+
+
+@app.post("/api/live/reset-pause")
+async def reset_live_pause(payload: Dict[str, Any] = Body(default={})):
+    """Resets the dynamic cooling pause and consecutive loss streak."""
+    segment = payload.get("segment", "all")
+    res = live_trade_daemon.reset_pause(segment=segment)
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {"status": "success", "result": res, "state": live_trade_daemon.get_state()}
 
 
 @app.post("/api/live/toggle")
@@ -1762,6 +2971,76 @@ async def toggle_live_trading_armed(payload: Dict[str, Any] = Body(default={})):
     }
 
 
+@app.post("/api/live/segment-mode")
+async def set_live_segment_mode(payload: Dict[str, Any] = Body(default={})):
+    """Sets the 3-mode toggle ('Disabled', 'Manual', 'Automatic') for a specific segment."""
+    segment = payload.get("segment", "index")
+    mode = payload.get("mode", "Disabled")
+    try:
+        res = live_trade_daemon.set_segment_mode(segment=segment, mode=mode)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {"status": "ok", "result": res, "state": live_trade_daemon.get_state()}
+
+
+@app.post("/api/live/enter-recommendation")
+async def enter_live_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """Executes a trade entry for an AI recommendation when confirmed by user in Manual Mode."""
+    segment = payload.get("segment", "index")
+    try:
+        trade_obj = live_trade_daemon.enter_recommendation(segment=segment)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {"status": "ok", "trade": trade_obj, "state": live_trade_daemon.get_state()}
+
+
+@app.post("/api/live/dismiss-recommendation")
+async def dismiss_live_recommendation(payload: Dict[str, Any] = Body(default={})):
+    """Dismisses an active AI recommendation."""
+    segment = payload.get("segment", "index")
+    res = live_trade_daemon.dismiss_recommendation(segment=segment)
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {"status": "ok", "result": res, "state": live_trade_daemon.get_state()}
+
+
+@app.get("/api/live/recommendations")
+async def get_live_recommendations():
+    """Returns all current AI recommendations across Index, MCX, and Gold."""
+    return {
+        "status": "ok",
+        "recommendations": live_trade_daemon.recommendations,
+        "active_recommendation": live_trade_daemon.get_active_recommendation()
+    }
+
+
+@app.get("/api/audit/evaluations")
+async def get_audit_evaluations(symbol: Optional[str] = None, limit: int = 50):
+    """Returns recent persistent trade evaluation audit logs and checklist snapshots."""
+    try:
+        from trading_engine.quant_core.audit_logger import get_recent_audit_evaluations
+        evaluations = get_recent_audit_evaluations(symbol=symbol, limit=limit)
+        return {
+            "status": "ok",
+            "symbol": symbol,
+            "count": len(evaluations),
+            "evaluations": evaluations
+        }
+    except Exception as e:
+        logger.error(f"Error reading audit evaluations: {e}")
+        return {"status": "error", "message": str(e), "evaluations": []}
+
+
 @app.post("/api/live/exit")
 async def exit_live_trading_active_trade(payload: Dict[str, Any] = Body(default={})):
     """1-click Market Exit for the active live trade."""
@@ -1774,12 +3053,31 @@ async def exit_live_trading_active_trade(payload: Dict[str, Any] = Body(default=
     return res
 
 
+@app.post("/api/live/modify-target")
+@app.post("/api/live/modify")
+async def modify_live_trading_target(payload: Dict[str, Any] = Body(default={})):
+    """Modifies Target and/or Stop Loss for the active live position."""
+    trade_id = payload.get("trade_id")
+    target = payload.get("target") or payload.get("new_target")
+    sl = payload.get("sl") or payload.get("new_sl")
+    entry_price = payload.get("entry_price") or payload.get("new_entry_price") or payload.get("entry_rate")
+    res = live_trade_daemon.modify_active_trade(trade_id=trade_id, new_target=target, new_sl=sl, new_entry_price=entry_price)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Modification failed."))
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return res
+
+
 @app.post("/api/live/reset")
 async def reset_live_trading_account(payload: Dict[str, Any] = Body(default={})):
-    """Resets live account balance to initial capital and clears logs with segregated funds."""
+    """Resets live account balance to initial capital and clears logs with segregated 3-segment funds."""
     eq_cap = float(payload.get("equity_capital", payload.get("stock_capital", payload.get("capital", 20000.0))))
     comm_cap = float(payload.get("commodity_capital", payload.get("crude_capital", 50000.0)))
-    live_trade_daemon.reset_state(equity_capital=eq_cap, commodity_capital=comm_cap)
+    gold_cap = float(payload.get("gold_capital", 50000.0))
+    live_trade_daemon.reset_state(equity_capital=eq_cap, commodity_capital=comm_cap, gold_capital=gold_cap)
     try:
         await broadcast_live_full_state()
     except Exception:
@@ -1789,8 +3087,12 @@ async def reset_live_trading_account(payload: Dict[str, Any] = Body(default={}))
 
 @app.post("/api/live/sync")
 async def sync_live_trading_broker():
-    """Forces direct synchronization with ICICI Direct Breeze API."""
-    sync_res = live_trade_daemon.sync_broker_data(force=True)
+    """Forces direct synchronization with ICICI Direct Breeze API in background thread."""
+    try:
+        sync_res = await asyncio.to_thread(live_trade_daemon.sync_broker_data, force=True)
+    except Exception as e:
+        logger.error(f"Error during async broker sync: {e}")
+        sync_res = {"status": "error", "message": str(e)}
     try:
         await broadcast_live_full_state()
     except Exception:
@@ -1800,6 +3102,67 @@ async def sync_live_trading_broker():
         "sync_result": sync_res,
         "state": live_trade_daemon.get_state()
     }
+
+
+@app.post("/api/live/record-trade")
+async def record_live_broker_trade(payload: Dict[str, Any] = Body(...)):
+    """
+    Records or reconciles a manual trade placed directly in ICICI Direct (Web/App)
+    so it immediately updates live trade details, stats, capital, and PnL.
+    """
+    res = live_trade_daemon.record_manual_trade(payload)
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {
+        "status": res.get("status", "ok"),
+        "result": res,
+        "state": live_trade_daemon.get_state()
+    }
+
+
+@app.post("/api/live/trade/edit")
+async def edit_live_closed_trade(payload: Dict[str, Any] = Body(default={})):
+    """Edits a closed live trade (entry/exit time, prices, charges, reason)."""
+    trade_id = payload.get("trade_id") or payload.get("id")
+    res = live_trade_daemon.edit_closed_trade(trade_id=trade_id, updates=payload)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Edit failed."))
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return res
+
+
+@app.delete("/api/live/trade/{trade_id}")
+async def delete_live_broker_trade(trade_id: str):
+    """Deletes an erroneously recorded trade from live trade history."""
+    res = live_trade_daemon.delete_trade(trade_id)
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return {
+        "status": res.get("status", "ok"),
+        "result": res,
+        "state": live_trade_daemon.get_state()
+    }
+
+
+@app.post("/api/live/trade/edit")
+async def edit_live_closed_trade(payload: Dict[str, Any] = Body(default={})):
+    """Edits a closed live trade (entry/exit time, prices, charges, reason)."""
+    trade_id = payload.get("trade_id") or payload.get("id")
+    res = live_trade_daemon.edit_closed_trade(trade_id=trade_id, updates=payload)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Edit failed."))
+    try:
+        await broadcast_live_full_state()
+    except Exception:
+        pass
+    return res
 
 
 _live_websockets: List[WebSocket] = []
@@ -1967,12 +3330,13 @@ async def get_simulation_dates():
     except Exception:
         from datetime import timezone, timedelta
         tz_kolkata = timezone(timedelta(hours=5, minutes=30))
+    from trading_engine.core.trading_calendar import is_trading_day as _cal_is_trading_day
     now_ist = datetime.now(tz_kolkata)
     today_str = now_ist.strftime("%Y-%m-%d")
-    is_weekday = now_ist.weekday() < 5
+    is_weekday = _cal_is_trading_day(now_ist.date())
 
-    # Cache for 60 seconds so rapid UI renders never block or hang the DB
-    if _cached_sim_dates and (now - _last_dates_fetch_ts < 60):
+    # Cache for 600 seconds so rapid UI renders never block or hang the DB
+    if _cached_sim_dates and (now - _last_dates_fetch_ts < 600):
         dates_copy = list(_cached_sim_dates)
         if is_weekday and today_str not in dates_copy:
             dates_copy.insert(0, today_str)
@@ -1982,30 +3346,24 @@ async def get_simulation_dates():
         is_pg = getattr(state.db_engine.dialect, "name", "") == "postgresql"
         if is_pg:
             q = text("""
-                SELECT trade_date FROM (
-                    SELECT DISTINCT (timestamp AT TIME ZONE 'Asia/Kolkata')::date AS trade_date
-                    FROM minute_candles
-                    WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50')
-                    UNION
-                    SELECT DISTINCT (timestamp AT TIME ZONE 'Asia/Kolkata')::date AS trade_date
-                    FROM tick_data
-                    WHERE timestamp >= NOW() - INTERVAL '30 days'
-                ) combined_dates
+                SELECT DISTINCT (timestamp AT TIME ZONE 'Asia/Kolkata')::date AS trade_date
+                FROM minute_candles
+                WHERE symbol IN ('NIFTY-I', 'NIFTY', 'NIFTY 50')
+                  AND timestamp >= NOW() - INTERVAL '45 days'
                 ORDER BY trade_date DESC
                 LIMIT 30
             """)
         else:
             q = text("""
-                SELECT trade_date FROM (
-                    SELECT DISTINCT date(timestamp) AS trade_date FROM minute_candles
-                    UNION
-                    SELECT DISTINCT date(timestamp) AS trade_date FROM tick_data
-                ) combined_dates
+                SELECT DISTINCT date(timestamp) AS trade_date
+                FROM minute_candles
                 ORDER BY trade_date DESC
                 LIMIT 30
             """)
-        with state.db_engine.connect() as conn:
-            rows = conn.execute(q).fetchall()
+        def _fetch_dates_sync():
+            with state.db_engine.connect() as conn:
+                return conn.execute(q).fetchall()
+        rows = await asyncio.to_thread(_fetch_dates_sync)
         dates = [str(r[0]) for r in rows if r[0]]
         if is_weekday and today_str not in dates:
             dates.insert(0, today_str)
@@ -2388,6 +3746,9 @@ async def run_simulation_replay_loop(records: List[Dict[str, Any]], sim_date: st
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    if ws.query_params.get("consumer") == "self_engine":
+        await self_engine_feed_websocket(ws)
+        return
     await ws.accept()
     state.active_websockets.append(ws)
     try:
@@ -2403,6 +3764,166 @@ async def websocket_endpoint(ws: WebSocket):
     except Exception:
         if ws in state.active_websockets:
             state.active_websockets.remove(ws)
+
+
+_self_engine_feed_clients: Dict[WebSocket, set] = {}
+_self_engine_oc_cache: Dict[str, Any] = {"ts": 0.0, "by_key": {}}
+
+
+def _query_self_engine_option_chain() -> Dict[tuple, Dict[str, Any]]:
+    """Read latest NIFTY option_chain quotes from TimescaleDB (collector fallback)."""
+    out: Dict[tuple, Dict[str, Any]] = {}
+    with state.db_engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT DISTINCT ON (strike, option_type)
+                   symbol, expiry, strike, option_type, ltp,
+                   bid_price, ask_price, volume, oi, oi_change,
+                   iv, delta, gamma, theta, vega,
+                   (timestamp AT TIME ZONE 'Asia/Kolkata') AS ts
+            FROM option_chain
+            WHERE underlying = 'NIFTY'
+              AND timestamp >= NOW() - INTERVAL '2 minutes'
+              AND option_type IN ('CE', 'PE')
+              AND ltp > 0
+            ORDER BY strike, option_type, timestamp DESC
+        """)).fetchall()
+    for r in rows:
+        side = "CALL" if str(r[3]).upper() in ("CE", "CALL") else "PUT"
+        strike = round(float(r[2]), 2)
+        ts_val = r[15].isoformat() if hasattr(r[15], "isoformat") else str(r[15])
+        out[(strike, side)] = {
+            "contract": str(r[0]),
+            "expiry": str(r[1]) if r[1] is not None else None,
+            "strike": strike,
+            "side": side,
+            "ltp": float(r[4]),
+            "bid_price": float(r[5]) if r[5] is not None else None,
+            "ask_price": float(r[6]) if r[6] is not None else None,
+            "volume": int(r[7] or 0),
+            "oi": int(r[8] or 0),
+            "oi_change": int(r[9] or 0),
+            "iv": float(r[10]) if r[10] is not None else None,
+            "delta": float(r[11]) if r[11] is not None else None,
+            "gamma": float(r[12]) if r[12] is not None else None,
+            "theta": float(r[13]) if r[13] is not None else None,
+            "vega": float(r[14]) if r[14] is not None else None,
+            "timestamp": ts_val,
+            "source": "COLLECTOR_OPTION_CHAIN",
+        }
+    return out
+
+
+async def self_engine_feed_websocket(ws: WebSocket):
+    """Read-only spot + ATM options stream for the separate self_engine app."""
+    await ws.accept()
+    _self_engine_feed_clients[ws] = set()
+    try:
+        await ws.send_json({"type": "SELF_ENGINE_INIT", "spot": round(state.current_spot, 2),
+                            "timestamp": datetime.now().isoformat()})
+        while True:
+            message = json.loads(await ws.receive_text())
+            action = str(message.get("type") or "").upper()
+            contract = str(message.get("contract") or "").strip()
+            if action == "PING":
+                await ws.send_json({"type": "PONG"})
+            elif action == "REQUEST_ACTIVE_OPTION" and contract:
+                _self_engine_feed_clients[ws].clear()
+                _self_engine_feed_clients[ws].add(contract)
+                await ws.send_json({"type": "OPTION_SUBSCRIBED", "contract": contract})
+            elif action == "STOP_ACTIVE_OPTION" and contract:
+                _self_engine_feed_clients[ws].discard(contract)
+                await ws.send_json({"type": "OPTION_UNSUBSCRIBED", "contract": contract})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        print(f"SelfEngineFeedWS error: {exc}", flush=True)
+    finally:
+        _self_engine_feed_clients.pop(ws, None)
+
+
+async def broadcast_self_engine_feed(packet: Dict[str, Any]):
+    """Forward only spot, its forming candle and the ATM CE/PE rows to self_engine."""
+    if not _self_engine_feed_clients or not packet.get("forming_candle"):
+        return
+    chain = packet.get("option_chain") or {}
+    atm_rows = [dict(row) for row in chain.get("chain", []) if row.get("is_atm")]
+    price_cache = get_all_live_prices()
+
+    need_oc_fallback = any(
+        "THEORETICAL" in str(r.get(f"{p}_source") or "").upper() or not r.get(f"{p}_ltp")
+        for r in atm_rows for p in ("call", "put")
+    ) or any(
+        not (price_cache.get(c) or price_cache.get(c.upper()) or price_cache.get(c.replace(" ", "").upper()))
+        for cs in _self_engine_feed_clients.values() for c in cs if c
+    )
+    oc_by_key: Dict[tuple, Dict[str, Any]] = _self_engine_oc_cache["by_key"]
+    if need_oc_fallback and (time.time() - _self_engine_oc_cache["ts"] > 4.0):
+        try:
+            oc_by_key = await asyncio.to_thread(_query_self_engine_option_chain)
+            _self_engine_oc_cache["by_key"] = oc_by_key
+            _self_engine_oc_cache["ts"] = time.time()
+        except Exception:
+            pass
+
+    for r in atm_rows:
+        stk = round(float(r.get("strike") or 0), 2)
+        for prefix, side in (("call", "CALL"), ("put", "PUT")):
+            if "THEORETICAL" in str(r.get(f"{prefix}_source") or "").upper() or not r.get(f"{prefix}_ltp"):
+                fb = oc_by_key.get((stk, side))
+                if fb:
+                    r[f"{prefix}_ltp"] = fb["ltp"]
+                    r[f"{prefix}_source"] = fb["source"]
+                    r[f"{prefix}_quote_timestamp"] = fb["timestamp"]
+                    r[f"{prefix}_oi"] = fb["oi"]
+                    r[f"{prefix}_volume"] = fb["volume"]
+                    r[f"{prefix}_iv"] = fb["iv"]
+                    if fb["delta"] is not None:
+                        r[f"{prefix}_delta"] = fb["delta"]
+
+    slim = {
+        "type": "TICK_UPDATE",
+        "spot": packet.get("spot"),
+        "timestamp": packet.get("timestamp"),
+        "forming_candle": packet.get("forming_candle"),
+        "option_chain": {"underlying": chain.get("underlying", "NIFTY"),
+                         "spot": chain.get("spot", packet.get("spot")),
+                         "atm_strike": chain.get("atm_strike"), "expiry": chain.get("expiry"),
+                         "chain": atm_rows},
+    }
+    dead = []
+    for client in list(_self_engine_feed_clients):
+        try:
+            outgoing = dict(slim)
+            active_contracts = _self_engine_feed_clients.get(client) or set()
+            if active_contracts:
+                active_contract = next(iter(active_contracts))
+                active_quote = (price_cache.get(active_contract) or price_cache.get(active_contract.upper())
+                                or price_cache.get(active_contract.replace(" ", "").upper()))
+                if active_quote and active_quote.get("price"):
+                    outgoing["active_option_quote"] = {
+                        "contract": active_contract,
+                        "ltp": float(active_quote["price"]),
+                        "timestamp": active_quote.get("ts"),
+                        "source": active_quote.get("source") or "VPS_PRICE_CACHE",
+                    }
+                else:
+                    import re as _re
+                    m = _re.search(r"(\d+)(CE|PE)$", active_contract.replace(" ", "").upper())
+                    if m:
+                        fb = oc_by_key.get((round(float(m.group(1)), 2), "CALL" if m.group(2) == "CE" else "PUT"))
+                        if fb:
+                            outgoing["active_option_quote"] = {
+                                "contract": active_contract,
+                                "ltp": fb["ltp"],
+                                "timestamp": fb["timestamp"],
+                                "source": fb["source"],
+                            }
+            await asyncio.wait_for(client.send_json(outgoing), timeout=0.25)
+        except Exception as exc:
+            print(f"broadcast_self_engine_feed error: {exc}", flush=True)
+            dead.append(client)
+    for client in dead:
+        _self_engine_feed_clients.pop(client, None)
 
 
 async def broadcast_state():
@@ -2454,6 +3975,9 @@ async def run_live_tick_broadcaster():
     """
     print("LiveTickBroadcaster: Started real-time sub-second tick monitoring...", flush=True)
     last_prediction_refresh = 0.0
+    last_db_query_time = 0.0
+    last_err_log = 0.0
+    _dbg_count = 0
 
     while True:
         try:
@@ -2464,8 +3988,17 @@ async def run_live_tick_broadcaster():
                 market_open = is_market_open_now()
                 is_fresh_tick = False
 
-                # 1. Check instantaneous sub-second price cache from /tmp/td_live_prices.json
-                if os.path.exists("/tmp/td_live_prices.json"):
+                # 0. Check instantaneous in-memory price bus first (0 disk I/O, 0 DB queries, sub-microsecond)
+                for sym_cand in ("NIFTY", "NIFTY 50", "NIFTY-I"):
+                    bus_p = get_live_price_from_bus(sym_cand)
+                    if bus_p and bus_p > 0:
+                        tick_price = float(bus_p)
+                        tick_time = datetime.now().isoformat()
+                        is_fresh_tick = True
+                        break
+
+                # 1. Check sub-second price cache from /tmp/td_live_prices.json if bus had no spot
+                if tick_price is None and os.path.exists("/tmp/td_live_prices.json"):
                     try:
                         mtime = os.path.getmtime("/tmp/td_live_prices.json")
                         if time.time() - mtime < 120:
@@ -2483,29 +4016,36 @@ async def run_live_tick_broadcaster():
                     except Exception:
                         pass
 
-                # 2. Fallback to latest tick in TimescaleDB tick_data table
-                if tick_price is None:
+                # 2. Rate-limited fallback to latest tick in TimescaleDB (at most once every 15s to prevent disk churn)
+                now_s = time.time()
+                if tick_price is None and (now_s - last_db_query_time > 15.0):
+                    last_db_query_time = now_s
+                    def _query_db_latest():
+                        try:
+                            with state.db_engine.connect() as conn:
+                                return conn.execute(text("""
+                                    SELECT timestamp, price 
+                                    FROM tick_data 
+                                    WHERE symbol IN ('NIFTY-I', 'NIFTY 50')
+                                      AND timestamp >= NOW() - INTERVAL '1 day'
+                                    ORDER BY timestamp DESC 
+                                    LIMIT 1
+                                """)).fetchone()
+                        except Exception:
+                            return None
                     try:
-                        with state.db_engine.connect() as conn:
-                            row = conn.execute(text("""
-                                SELECT timestamp, price 
-                                FROM tick_data 
-                                WHERE symbol IN ('NIFTY-I', 'NIFTY 50')
-                                ORDER BY timestamp DESC 
-                                LIMIT 1
-                            """)).fetchone()
-                            if row and row[1]:
-                                tick_time = str(row[0])
-                                tick_price = float(row[1])
-                                db_ts = row[0]
-                                if hasattr(db_ts, "timestamp") and abs(time.time() - db_ts.timestamp()) < 120:
-                                    is_fresh_tick = True
+                        row = await asyncio.to_thread(_query_db_latest)
+                        if row and row[1]:
+                            tick_time = str(row[0])
+                            tick_price = float(row[1])
+                            db_ts = row[0]
+                            if hasattr(db_ts, "timestamp") and abs(time.time() - db_ts.timestamp()) < 120:
+                                is_fresh_tick = True
                     except Exception:
                         pass
 
                 if tick_price is not None and tick_price > 0:
                     state.current_spot = tick_price
-                    enqueue_tick_for_db("NIFTY 50", tick_price)
                     now = datetime.now()
                     now_min = now.replace(second=0, microsecond=0)
                     now_min_ts = int(now_min.timestamp())
@@ -2522,7 +4062,7 @@ async def run_live_tick_broadcaster():
                                 except Exception:
                                     pass
                                 try:
-                                    compute_live_market_prediction()
+                                    await asyncio.to_thread(compute_live_market_prediction)
                                     last_prediction_refresh = time.time()
                                 except Exception:
                                     pass
@@ -2604,6 +4144,7 @@ async def run_live_tick_broadcaster():
                         dyn_sugg = []
                         state.prediction = dyn_pred
 
+                    dyn_chain = build_option_chain_data(tick_price)
                     packet = {
                         "type": "TICK_UPDATE",
                         "spot": round(tick_price, 2),
@@ -2619,6 +4160,10 @@ async def run_live_tick_broadcaster():
                         "timestamp": now.isoformat()
                     }
                     await broadcast_packet(packet)
+                    await broadcast_self_engine_feed(packet)
+                    if _dbg_count < 3:
+                        _dbg_count += 1
+                        print(f"LiveTickBroadcaster OK #{_dbg_count}: spot={tick_price} fc={bool(state.forming_candle)} clients={len(_self_engine_feed_clients)}", flush=True)
 
                     # ⚡ Immediately push to contract WS clients (zero waiting for contract loop)
                     if market_open and is_fresh_tick:
@@ -2653,8 +4198,11 @@ async def run_live_tick_broadcaster():
                         except Exception:
                             pass
 
-        except Exception:
-            pass
+        except Exception as exc:
+            if time.time() - last_err_log > 10.0:
+                last_err_log = time.time()
+                import traceback
+                print(f"LiveTickBroadcaster error: {exc}\n{traceback.format_exc()}", flush=True)
 
         await asyncio.sleep(0.5)
 
@@ -2734,19 +4282,36 @@ async def on_startup():
     asyncio.create_task(run_contract_tick_broadcaster())
     asyncio.create_task(run_broker_websocket_stream())
     asyncio.create_task(run_broker_subscription_manager())
+    asyncio.create_task(run_active_position_quote_watchdog())
     asyncio.create_task(run_tick_db_writer())
+    asyncio.create_task(run_depth_db_writer())
+    asyncio.create_task(run_screener_scheduler())
     if os.getenv("ENABLE_CLOUDFLARE_TUNNEL", "0").lower() in ("1", "true", "yes"):
         state.tunnel_task = asyncio.create_task(run_tunnel_supervisor())
     from trading_engine.execution.autonomous_runner import autonomous_runner
     state.autonomous_runner_task = asyncio.create_task(autonomous_runner.run_loop())
     try:
-        adapter = get_active_broker_adapter()
-        if adapter.is_configured():
-            await asyncio.to_thread(adapter.connect)
-            if adapter.is_connected:
-                await asyncio.to_thread(adapter.start_websocket, on_broker_websocket_tick)
+        from trading_engine.adapters.kite_adapter import default_kite_adapter
+        from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+        _sync_daemon_broker_adapters()
+        for name, adapter in (("KITE", default_kite_adapter), ("BREEZE", default_breeze_adapter)):
+            try:
+                if adapter.is_configured():
+                    await asyncio.to_thread(adapter.connect)
+                    if adapter.is_connected:
+                        await asyncio.to_thread(adapter.start_websocket, on_broker_websocket_tick)
+            except Exception as b_err:
+                print(f"Startup: Error connecting {name} adapter: {b_err}", flush=True)
+
+        try:
+            from trading_engine.live_engine.live_trade_daemon import live_trade_daemon
+            from trading_engine.live_engine.paper_trade_daemon import paper_daemon
+            await asyncio.to_thread(live_trade_daemon.sync_broker_data, force=True)
+            await asyncio.to_thread(paper_daemon.bootstrap_indices_quotes)
+        except Exception as sync_err:
+            print(f"Startup: Error synchronizing live broker funds: {sync_err}", flush=True)
     except Exception as e:
-        print(f"Startup: Error connecting active broker adapter: {e}", flush=True)
+        print(f"Startup: Error initializing hybrid broker adapters: {e}", flush=True)
 
 
 @app.on_event("shutdown")
@@ -2777,17 +4342,13 @@ async def serve_index(request: Request):
         return FileResponse(
             STATIC_DIR / "auth_login.html",
             headers={
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                "Pragma": "no-cache",
-                "Expires": "0",
+                "Cache-Control": "public, max-age=0, must-revalidate",
             }
         )
     return FileResponse(
         STATIC_DIR / "index.html",
         headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
-            "Expires": "0",
+            "Cache-Control": "public, max-age=0, must-revalidate",
         }
     )
 
@@ -2862,9 +4423,7 @@ async def serve_contract():
     return FileResponse(
         STATIC_DIR / "contract.html",
         headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
-            "Expires": "0",
+            "Cache-Control": "public, max-age=0, must-revalidate",
         }
     )
 
@@ -2920,7 +4479,7 @@ except Exception as _e:
 @app.get("/api/contracts/expiries")
 async def contract_expiries(underlying: str = Query("NIFTY")):
     """Return available future option expiry dates for the given underlying."""
-    expiries = get_available_expiries(underlying=underlying)
+    expiries = await asyncio.to_thread(get_available_expiries, underlying=underlying)
     return {
         "underlying": underlying.upper(),
         "total": len(expiries),
@@ -2934,7 +4493,7 @@ async def contract_option_chain(
     expiry: Optional[str] = Query(None)
 ):
     und_upper = underlying.strip().upper()
-    spot = resolve_spot_price(und_upper, expiry=expiry)
+    spot = await asyncio.to_thread(resolve_spot_price, und_upper, expiry=expiry)
     data = await asyncio.to_thread(get_option_chain_data, underlying=und_upper, expiry=expiry, spot_price=spot)
     return data
 
@@ -3058,6 +4617,17 @@ async def contract_ws_endpoint(websocket: WebSocket, symbol: str = Query(...)):
     await websocket.accept()
     register_contract_client(symbol, websocket)
     print(f"ContractWS: Client connected for {symbol}", flush=True)
+
+    # Immediately subscribe on both Kite & Breeze (don't wait 5s for background loop)
+    try:
+        from trading_engine.adapters.kite_adapter import default_kite_adapter
+        from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+        for _adp in (default_kite_adapter, default_breeze_adapter):
+            _ws_ok = _adp.is_ws_alive() if hasattr(_adp, "is_ws_alive") else bool(getattr(_adp, "ws_connected", False))
+            if getattr(_adp, "is_connected", False) and _ws_ok:
+                asyncio.create_task(asyncio.to_thread(_adp.subscribe_feeds, symbol))
+    except Exception:
+        pass
 
     try:
         # 1. Provide immediate initial tick to client upon connect
@@ -3254,43 +4824,80 @@ async def get_kite_vault_status():
     }
 
 
+@app.get("/api/system/footer-metrics")
+async def get_system_footer_metrics():
+    """
+    Returns real-time telemetry metrics for the desktop footer bar:
+    - Zerodha Kite API calls & limit
+    - ICICI Breeze API calls & limit
+    - Gemini AI API calls & limit
+    - CPU Load % & RAM Usage
+    - Active Live Trade floating P&L
+    """
+    from trading_engine.core.telemetry_manager import telemetry_manager
+    return telemetry_manager.get_full_footer_metrics()
+
+
+
 @app.get("/api/vault/broker-status")
 async def get_broker_vault_status():
     """
-    Returns unified configuration status for both Zerodha Kite and ICICI Direct Breeze.
+    Returns unified configuration and live session/WebSocket status for BOTH
+    Zerodha Kite and ICICI Direct Breeze, plus hybrid feed/execution routing.
     Credentials values are NEVER returned.
     """
     from trading_engine.core.credentials import SecretKey
     from trading_engine.core.keyvault import (
         get_secret,
-        set_secret,
         get_kite_credentials,
-        set_kite_credentials,
         get_breeze_credentials,
-        set_breeze_credentials,
     )
-    active_broker = (get_secret(SecretKey.ACTIVE_BROKER) or "kite").strip().lower()
+    from trading_engine.adapters.broker_router import get_routing_config, can_switch_trading_broker, get_trading_locks
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
 
+    active_broker = (get_secret(SecretKey.ACTIVE_BROKER) or "kite").strip().lower()
     kite_creds = get_kite_credentials()
     breeze_creds = get_breeze_credentials()
+    routing = get_routing_config()
+    can_switch, switch_reason, active_list = can_switch_trading_broker(
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
+    trading_locks = get_trading_locks(
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
 
     return {
         "status": "ok",
         "active_broker": active_broker,
+        "routing": routing,
+        "trading_lock": {
+            "can_switch": can_switch,
+            "reason": switch_reason,
+            "active_trades": active_list,
+        },
+        "trading_locks": trading_locks,
         "kite": {
             "configured": kite_creds.is_configured,
+            "connected": bool(getattr(default_kite_adapter, "is_connected", False)),
+            "ws_connected": bool(getattr(default_kite_adapter, "ws_connected", False)),
+            "user_name": getattr(default_kite_adapter, "user_name", "") or "",
             "api_key_set": bool(kite_creds.api_key),
-            "access_token_set": bool(kite_creds.access_token)
+            "access_token_set": bool(kite_creds.access_token),
         },
         "breeze": {
             "configured": breeze_creds.is_configured,
+            "connected": bool(getattr(default_breeze_adapter, "is_connected", False)),
+            "ws_connected": bool(getattr(default_breeze_adapter, "ws_connected", False)),
             "autologin_ready": breeze_creds.is_autologin_ready,
             "api_key_set": bool(breeze_creds.api_key),
             "api_secret_set": bool(breeze_creds.api_secret),
             "session_token_set": bool(breeze_creds.session_token),
             "user_id_set": bool(breeze_creds.user_id),
-            "totp_key_set": bool(breeze_creds.totp_key)
-        }
+            "totp_key_set": bool(breeze_creds.totp_key),
+        },
     }
 
 
@@ -3310,9 +4917,10 @@ async def update_kite_vault_credentials(payload: Dict[str, Any] = Body(...)):
         return JSONResponse(status_code=400, content={"status": "error", "message": "Kite Access Token cannot be empty."})
 
     from trading_engine.core.credentials import SecretKey
-    from trading_engine.core.keyvault import set_kite_credentials, set_secret
+    from trading_engine.core.keyvault import get_secret, set_kite_credentials, set_secret
     set_kite_credentials(api_key=api_key, access_token=access_token)
-    set_secret(SecretKey.ACTIVE_BROKER, "kite")
+    if not get_secret(SecretKey.ACTIVE_BROKER):
+        set_secret(SecretKey.ACTIVE_BROKER, "kite")
 
     try:
         _cdm.reset_kite()
@@ -3324,6 +4932,7 @@ async def update_kite_vault_credentials(payload: Dict[str, Any] = Body(...)):
         from trading_engine.adapters.kite_adapter import default_kite_adapter
         default_kite_adapter.reset()
         default_kite_adapter.connect()
+        _sync_daemon_broker_adapters()
         if default_kite_adapter.is_connected:
             default_kite_adapter.start_websocket(on_broker_websocket_tick)
     except Exception as e:
@@ -3359,6 +4968,7 @@ async def update_breeze_vault_credentials(payload: Dict[str, Any] = Body(...)):
         from trading_engine.adapters.breeze_adapter import default_breeze_adapter
         default_breeze_adapter.reset()
         default_breeze_adapter.connect()
+        _sync_daemon_broker_adapters(get_active_broker_adapter())
     except Exception as e:
         print(f"Server: Error reloading Breeze client: {e}", flush=True)
 
@@ -3457,14 +5067,18 @@ async def breeze_oauth_callback(request: Request, apisession: Optional[str] = No
         )
 
     from trading_engine.core.credentials import SecretKey
-    from trading_engine.core.keyvault import set_breeze_session_token, set_secret
+    from trading_engine.core.keyvault import get_secret, set_breeze_session_token, set_secret
     set_breeze_session_token(str(token))
-    set_secret(SecretKey.ACTIVE_BROKER, "breeze")
+    if not get_secret(SecretKey.ACTIVE_BROKER):
+        set_secret(SecretKey.ACTIVE_BROKER, "breeze")
 
     try:
         from trading_engine.adapters.breeze_adapter import default_breeze_adapter
         default_breeze_adapter.reset()
         default_breeze_adapter.connect()
+        _sync_daemon_broker_adapters()
+        if default_breeze_adapter.is_connected:
+            default_breeze_adapter.start_websocket(on_broker_websocket_tick)
     except Exception as e:
         print(f"Server: Error reloading Breeze client on callback: {e}", flush=True)
 
@@ -3527,7 +5141,8 @@ async def kite_oauth_callback(request: Request, request_token: Optional[str] = N
             status_code=400
         )
 
-    from trading_engine.core.keyvault import get_kite_credentials, set_kite_credentials, set_secret
+    from trading_engine.core.credentials import SecretKey
+    from trading_engine.core.keyvault import get_secret, get_kite_credentials, set_kite_credentials, set_secret
     creds = get_kite_credentials()
 
     if not creds.is_login_configured:
@@ -3542,7 +5157,8 @@ async def kite_oauth_callback(request: Request, request_token: Optional[str] = N
         session_data = kc.generate_session(str(token).strip(), api_secret=creds.api_secret)
         access_token = session_data["access_token"]
         set_kite_credentials(access_token=access_token)
-        set_secret(SecretKey.ACTIVE_BROKER, "kite")
+        if not get_secret(SecretKey.ACTIVE_BROKER):
+            set_secret(SecretKey.ACTIVE_BROKER, "kite")
 
         # Hot-reload Kite client and WebSocket
         _cdm.reset_kite()
@@ -3550,6 +5166,7 @@ async def kite_oauth_callback(request: Request, request_token: Optional[str] = N
         from trading_engine.adapters.kite_adapter import default_kite_adapter
         default_kite_adapter.reset()
         default_kite_adapter.connect()
+        _sync_daemon_broker_adapters()
         if default_kite_adapter.is_connected:
             default_kite_adapter.start_websocket(on_broker_websocket_tick)
     except Exception as e:
@@ -3583,85 +5200,424 @@ async def kite_oauth_callback(request: Request, request_token: Optional[str] = N
     return HTMLResponse(content=html)
 
 
+@app.get("/api/vault/hybrid-routing")
+async def get_hybrid_routing_endpoint():
+    """Returns per-asset feed routing (INDEX, MCX, GOLD), per-segment live trading accounts, and lock state."""
+    from trading_engine.adapters.broker_router import get_routing_config, can_switch_trading_broker, get_trading_locks
+    can_switch, reason, active_list = can_switch_trading_broker(
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
+    return {
+        "status": "ok",
+        "routing": get_routing_config(),
+        "trading_lock": {
+            "can_switch": can_switch,
+            "reason": reason,
+            "active_trades": active_list,
+        },
+        "trading_locks": get_trading_locks(
+            live_daemon=live_trade_daemon,
+            paper_daemon=paper_daemon,
+        ),
+    }
+
+
+@app.post("/api/vault/hybrid-routing")
+async def update_hybrid_routing_endpoint(payload: Dict[str, Any] = Body(...)):
+    """
+    Updates per-asset feed routing (INDEX, MCX, GOLD) and/or runtime live trading account.
+    Rejects changing Live Trading Account with HTTP 409 whenever any live trade is active.
+    """
+    from trading_engine.adapters.broker_router import update_routing_config
+    ok, code, body = update_routing_config(
+        payload=payload,
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
+    if ok:
+        _sync_daemon_broker_adapters()
+        try:
+            _cdm._option_chain_cache.clear()
+        except Exception:
+            pass
+    return JSONResponse(status_code=code, content=body)
+
+
+@app.post("/api/vault/trading-broker")
+async def set_trading_broker_endpoint(payload: Dict[str, Any] = Body(...)):
+    """
+    Switches runtime live order execution account ('kite' or 'breeze') ONLY when no live trade is active.
+    """
+    broker = str(payload.get("broker", payload.get("trading_broker", ""))).strip().lower()
+    from trading_engine.adapters.broker_router import update_routing_config
+    ok, code, body = update_routing_config(
+        payload={"trading_broker": broker},
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
+    if ok:
+        _sync_daemon_broker_adapters()
+    return JSONResponse(status_code=code, content=body)
+
+
 @app.post("/api/vault/active-broker")
 async def set_active_broker_endpoint(payload: Dict[str, Any] = Body(...)):
     """
-    Switches active market broker between 'kite' (Zerodha) and 'breeze' (ICICI Direct).
+    Legacy global broker switcher preserved for backward compatibility;
+    keeps both broker WebSockets running in hybrid mode and guards against active live trades.
     """
     broker = str(payload.get("broker", "kite")).strip().lower()
     if broker not in ["kite", "breeze"]:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Broker must be 'kite' or 'breeze'."})
 
+    from trading_engine.adapters.broker_router import update_routing_config
+    ok, code, body = update_routing_config(
+        payload={"trading_broker": broker},
+        live_daemon=live_trade_daemon,
+        paper_daemon=paper_daemon,
+    )
+    if not ok:
+        return JSONResponse(status_code=code, content=body)
+
     from trading_engine.core.keyvault import set_secret
     set_secret("ACTIVE_BROKER", broker)
-
-    try:
-        _cdm.reset_all_brokers()
-        adapter = get_active_broker_adapter()
-        if adapter.is_configured():
-            adapter.connect()
-            if adapter.is_connected:
-                adapter.start_websocket(on_broker_websocket_tick)
-    except Exception as e:
-        print(f"Server: Error resetting/connecting broker clients: {e}", flush=True)
+    _sync_daemon_broker_adapters()
 
     return {
         "status": "success",
         "active_broker": broker,
+        "routing": body.get("routing"),
         "message": f"Active broker switched to {'ICICI Direct Breeze' if broker == 'breeze' else 'Zerodha Kite'}."
     }
 
 
 
 
-# ── Persistent TimescaleDB Tick Writer Queue ────────────────────────────────
-_tick_db_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+# ── Persistent TimescaleDB Tick Writer Buffer (Thread-Safe & Batch-Flushed) ─
+_tick_db_buffer: deque = deque(maxlen=50000)
+_tick_db_lock: threading.Lock = threading.Lock()
+_dropped_tick_counts: Dict[str, int] = {}
+_dropped_tick_last_log_min: str = ""
+_shadow_tick_last_log_min: str = ""
+_shadow_tick_counts: int = 0
+_last_clean_nifty_spot_px: float = 0.0
+_last_clean_nifty_fut_basis: float = 0.0
 
-def enqueue_tick_for_db(symbol: str, price: float, volume: int = 0, oi: int = 0, ts: Optional[datetime] = None):
-    """Enqueues tick for asynchronous non-blocking persistence into TimescaleDB tick_data table."""
+
+def _parse_tick_ts_ist(ts: Optional[Any]) -> datetime:
+    from trading_engine.core.trading_calendar import to_ist
+    if ts is None:
+        return to_ist(None)
+    if isinstance(ts, datetime):
+        return to_ist(ts)
+    if isinstance(ts, (int, float)):
+        return to_ist(datetime.fromtimestamp(float(ts)))
     try:
-        if price and price > 0:
-            _tick_db_queue.put_nowait((ts or datetime.now(), symbol, float(price), int(volume or 0), int(oi or 0)))
+        return to_ist(datetime.fromisoformat(str(ts).replace("Z", "+00:00")))
     except Exception:
-        pass
+        return to_ist(None)
+
+
+def _should_drop_nifty_tick(symbol: str, px: float, ts: Optional[Any]) -> Optional[str]:
+    """
+    Ingestion guard for NIFTY / NIFTY 50 spot ticks.
+    Returns drop reason string if tick should be dropped, else None.
+    """
+    global _dropped_tick_last_log_min, _shadow_tick_last_log_min, _shadow_tick_counts, _last_clean_nifty_spot_px, _last_clean_nifty_fut_basis
+    sym_u = str(symbol or "").strip().upper()
+    if sym_u not in ("NIFTY", "NIFTY 50"):
+        return None
+
+    from trading_engine.core.trading_calendar import is_market_open as _cal_is_market_open
+    ts_ist = _parse_tick_ts_ist(ts)
+    reason = None
+    if ts_ist.year < 2020:
+        reason = "pre_2020_ts"
+    elif not _cal_is_market_open(ts_ist, segment="NSE Cash"):
+        reason = "market_closed"
+    elif abs(px - 23053.1) < 1e-4:
+        reason = "placeholder_23053.1"
+    else:
+        try:
+            fut_px = float(get_live_ltp("NIFTY-I") or 0.0)
+        except Exception as e:
+            fut_px = 0.0
+        if fut_px > 0.0:
+            cur_basis = abs(fut_px - px)
+            if cur_basis <= 0.05 and _last_clean_nifty_fut_basis > 20.0:
+                # Shadow mode: log only, do NOT drop, and do NOT update clean spot/basis state
+                _shadow_tick_counts += 1
+                cur_min_sh = ts_ist.strftime("%Y-%m-%d %H:%M")
+                if cur_min_sh != _shadow_tick_last_log_min:
+                    print(
+                        f"👻 [TickGuardShadow] would drop ({cur_min_sh}, count={_shadow_tick_counts}): "
+                        f"symbol={symbol} price={px:.2f} nifty_i={fut_px:.2f} basis={cur_basis:.2f} "
+                        f"last_clean_basis={_last_clean_nifty_fut_basis:.2f}",
+                        flush=True,
+                    )
+                    _shadow_tick_counts = 0
+                    _shadow_tick_last_log_min = cur_min_sh
+                return None
+            if cur_basis > 20.0:
+                _last_clean_nifty_fut_basis = cur_basis
+
+    if reason:
+        cur_min = ts_ist.strftime("%Y-%m-%d %H:%M")
+        _dropped_tick_counts[reason] = _dropped_tick_counts.get(reason, 0) + 1
+        if cur_min != _dropped_tick_last_log_min:
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(_dropped_tick_counts.items()))
+            print(f"🛡️ [TickIngestionGuard] Dropped NIFTY ticks ({cur_min}): {summary}", flush=True)
+            _dropped_tick_counts.clear()
+            _dropped_tick_last_log_min = cur_min
+        return reason
+
+    _last_clean_nifty_spot_px = px
+    return None
+
+
+_depth_db_buffer: deque = deque(maxlen=50000)
+_depth_db_lock = threading.Lock()
+
+
+_IST_TZ = None
+
+
+def _parse_exchange_ts(raw_ts: Any) -> Optional[datetime]:
+    """Best-effort parse of Breeze/Kite exchange timestamp strings into IST-aware datetime."""
+    if raw_ts is None or raw_ts == "":
+        return None
+    if isinstance(raw_ts, datetime):
+        return raw_ts
+    s = str(raw_ts).strip()
+    if not s:
+        return None
+    global _IST_TZ
+    if _IST_TZ is None:
+        from datetime import timezone as _tz, timedelta as _td
+        _IST_TZ = _tz(_td(hours=5, minutes=30))
+    ist_tz = _IST_TZ
+    for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b  %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            return dt.replace(tzinfo=ist_tz)
+        except Exception:
+            continue
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ist_tz)
+        return dt
+    except Exception:
+        return None
+
+
+def enqueue_depth_for_db(
+    symbol: str,
+    bids: list,
+    asks: list,
+    total_buy_qty: int = 0,
+    total_sell_qty: int = 0,
+    ltp: float = 0.0,
+    exchange_ts: Any = None,
+    source_broker: str = "breeze",
+    ts: Optional[datetime] = None,
+):
+    """Enqueues a Best-5 market depth snapshot for non-blocking bulk persistence into market_depth."""
+    try:
+        if symbol and (bids or asks):
+            ext = _parse_exchange_ts(exchange_ts)
+            row = (
+                ts or datetime.now(),
+                ext,
+                str(symbol),
+                str(source_broker or "breeze"),
+                float(ltp) if ltp and float(ltp) > 0 else None,
+                int(total_buy_qty or 0) if total_buy_qty else None,
+                int(total_sell_qty or 0) if total_sell_qty else None,
+                json.dumps(bids or []),
+                json.dumps(asks or []),
+            )
+            with _depth_db_lock:
+                _depth_db_buffer.append(row)
+    except Exception as e:
+        print(f"⚠️ enqueue_depth_for_db error ({symbol}): {e}", flush=True)
+
+
+def _flush_depth_batch_sync(db_engine, items: List[tuple]) -> int:
+    """Flushes a batch of Best-5 market_depth rows using psycopg2 execute_values."""
+    if not items or not db_engine:
+        return 0
+    with db_engine.begin() as conn:
+        driver = str(getattr(getattr(db_engine, "dialect", None), "driver", "") or "").lower()
+        if "psycopg2" in driver:
+            from psycopg2.extras import execute_values
+            raw_conn = conn.connection
+            with raw_conn.cursor() as cur:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO market_depth
+                        (timestamp, exchange_ts, symbol, source_broker, ltp, total_buy_qty, total_sell_qty, bids, asks)
+                    VALUES %s
+                    """,
+                    items,
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)",
+                    page_size=1000,
+                )
+            return len(items)
+        return 0
+
+
+async def run_depth_db_writer():
+    """High-throughput background worker that drains _depth_db_buffer into market_depth every 250ms."""
+    print("DepthDbWriter: Started high-throughput bulk TimescaleDB writer worker.", flush=True)
+    while True:
+        try:
+            to_write: List[tuple] = []
+            with _depth_db_lock:
+                while _depth_db_buffer and len(to_write) < 1000:
+                    to_write.append(_depth_db_buffer.popleft())
+            if to_write and hasattr(state, "db_engine") and state.db_engine:
+                try:
+                    await asyncio.to_thread(_flush_depth_batch_sync, state.db_engine, to_write)
+                except Exception as err:
+                    print(f"DepthDbWriter: Flush error: {err}", flush=True)
+            with _depth_db_lock:
+                has_more = len(_depth_db_buffer) >= 200
+            if not has_more:
+                await asyncio.sleep(0.25)
+        except Exception as e:
+            print(f"DepthDbWriter error: {e}", flush=True)
+            await asyncio.sleep(0.5)
+
+
+def enqueue_tick_for_db(
+    symbol: str,
+    price: float,
+    volume: int = 0,
+    oi: int = 0,
+    ts: Optional[datetime] = None,
+    bid_price: Optional[float] = None,
+    ask_price: Optional[float] = None,
+    bid_qty: int = 0,
+    ask_qty: int = 0,
+    ltq: Optional[int] = None,
+    atp: Optional[float] = None,
+    prev_oi: Optional[int] = None,
+    turnover: Optional[float] = None,
+    total_buy_qty: Optional[int] = None,
+    total_sell_qty: Optional[int] = None,
+    exchange_ts: Any = None,
+):
+    """Enqueues tick for thread-safe non-blocking bulk persistence into TimescaleDB tick_data table."""
+    try:
+        px = float(price or 0.0)
+        if px > 0 and symbol:
+            if _should_drop_nifty_tick(symbol, px, ts) is not None:
+                return
+            bp = float(bid_price) if (bid_price is not None and float(bid_price) > 0) else px
+            ap = float(ask_price) if (ask_price is not None and float(ask_price) > 0) else px
+            ext = _parse_exchange_ts(exchange_ts)
+            row = (
+                ts or datetime.now(),
+                str(symbol),
+                px,
+                int(volume or 0),
+                bp,
+                ap,
+                int(bid_qty or 0),
+                int(ask_qty or 0),
+                int(oi or 0),
+                float(atp) if (atp is not None and float(atp) > 0) else None,
+                int(prev_oi) if (prev_oi is not None and int(prev_oi) > 0) else None,
+                float(turnover) if (turnover is not None and float(turnover) > 0) else None,
+                int(ltq) if (ltq is not None and int(ltq) > 0) else None,
+                int(total_buy_qty) if (total_buy_qty is not None and int(total_buy_qty) > 0) else None,
+                int(total_sell_qty) if (total_sell_qty is not None and int(total_sell_qty) > 0) else None,
+                ext,
+            )
+            with _tick_db_lock:
+                _tick_db_buffer.append(row)
+    except Exception as e:
+        print(f"⚠️ enqueue_tick_for_db error ({symbol}): {e}", flush=True)
+
+
+def _flush_tick_batch_sync(db_engine, items: List[tuple]) -> int:
+    """
+    Flushes a batch of tick rows in a single multi-row DB roundtrip via psycopg2
+    `execute_values` (falling back cleanly to SQLAlchemy executemany for SQLite tests).
+    """
+    if not items or not db_engine:
+        return 0
+    rows = items
+    with db_engine.begin() as conn:
+        driver = str(getattr(getattr(db_engine, "dialect", None), "driver", "") or "").lower()
+        if "psycopg2" in driver:
+            from psycopg2.extras import execute_values
+            raw_conn = conn.connection
+            with raw_conn.cursor() as cur:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO tick_data
+                        (timestamp, symbol, price, volume, bid_price, ask_price, bid_qty, ask_qty, oi,
+                         atp, prev_oi, turnover, ltq, total_buy_qty, total_sell_qty, exchange_ts)
+                    VALUES %s
+                    """,
+                    rows,
+                    page_size=2000,
+                )
+            return len(rows)
+
+        stmt = text("""
+            INSERT INTO tick_data
+                (timestamp, symbol, price, volume, bid_price, ask_price, bid_qty, ask_qty, oi,
+                 atp, prev_oi, turnover, ltq, total_buy_qty, total_sell_qty, exchange_ts)
+            VALUES (:ts, :sym, :p, :v, :bp, :ap, :bq, :aq, :oi,
+                    :atp, :prev_oi, :turnover, :ltq, :tbq, :tsq, :ext);
+        """)
+        conn.execute(
+            stmt,
+            [
+                {
+                    "ts": r[0], "sym": r[1], "p": r[2], "v": r[3],
+                    "bp": r[4], "ap": r[5], "bq": r[6], "aq": r[7], "oi": r[8],
+                    "atp": r[9], "prev_oi": r[10], "turnover": r[11],
+                    "ltq": r[12], "tbq": r[13], "tsq": r[14], "ext": r[15],
+                }
+                for r in rows
+            ],
+        )
+        return len(rows)
 
 
 async def run_tick_db_writer():
     """
-    Dedicated background worker that flushes queued ticks into TimescaleDB tick_data table
-    every 500ms or when batch size reaches 50 records.
+    High-throughput background worker that drains the thread-safe tick buffer
+    every 250ms (up to 2,000 rows per single multi-row SQL insert) so TimescaleDB
+    stays <1s behind real time even during heavy multi-broker WebSocket bursts.
     """
-    print("TickDbWriter: Started persistent TimescaleDB writer worker.", flush=True)
-    batch = []
-    last_flush = time.time()
+    print("TickDbWriter: Started high-throughput bulk TimescaleDB writer worker.", flush=True)
 
     while True:
         try:
-            try:
-                item = await asyncio.wait_for(_tick_db_queue.get(), timeout=0.5)
-                batch.append(item)
-            except asyncio.TimeoutError:
-                pass
+            to_write: List[tuple] = []
+            with _tick_db_lock:
+                while _tick_db_buffer and len(to_write) < 2000:
+                    to_write.append(_tick_db_buffer.popleft())
 
-            now = time.time()
-            if len(batch) >= 50 or (batch and now - last_flush >= 1.0):
-                to_write = batch[:]
-                batch.clear()
-                last_flush = now
+            if to_write and hasattr(state, "db_engine") and state.db_engine:
+                try:
+                    await asyncio.to_thread(_flush_tick_batch_sync, state.db_engine, to_write)
+                except Exception as err:
+                    print(f"TickDbWriter: Flush error: {err}", flush=True)
 
-                def _flush(items):
-                    try:
-                        if hasattr(state, "db_engine") and state.db_engine:
-                            with state.db_engine.begin() as conn:
-                                for tick_ts, sym, px, vol, oi_val in items:
-                                    conn.execute(text("""
-                                        INSERT INTO tick_data (timestamp, symbol, price, volume, bid_price, ask_price, bid_qty, ask_qty, oi)
-                                        VALUES (:ts, :sym, :p, :v, :p, :p, 0, 0, :oi);
-                                    """), {"ts": tick_ts, "sym": sym, "p": px, "v": vol, "oi": oi_val})
-                    except Exception as err:
-                        print(f"TickDbWriter: Flush error: {err}", flush=True)
-
-                await asyncio.to_thread(_flush, to_write)
+            # Drain immediately if a backlog remains; otherwise sleep 250ms
+            with _tick_db_lock:
+                has_more = len(_tick_db_buffer) >= 200
+            if not has_more:
+                await asyncio.sleep(0.25)
         except Exception as e:
             print(f"TickDbWriter error: {e}", flush=True)
             await asyncio.sleep(0.5)
@@ -3687,25 +5643,94 @@ async def _broadcast_contract_packet(symbol: str, clients: List, packet: Dict[st
         unregister_contract_client(symbol, ws)
 
 
+_last_broker_symbol_tick_time: dict = {}
+
+_accepted_tick_counts: Dict[tuple, int] = {}
+_accepted_tick_last_log_min: str = ""
+_cross_broker_last_log_min: Dict[tuple, str] = {}
+_last_ws_nifty_px: float = 0.0
+_last_wd_nifty_px: float = 0.0
+_wd_max_drift_in_min: float = 0.0
+
+
 def on_broker_websocket_tick(tick: Dict[str, Any]):
     """
     Sub-second broker WebSocket callback.
-    Called directly whenever a live tick arrives from Breeze / broker socket:
+    Called directly whenever a live tick arrives from Kite or Breeze socket:
+    0. Drops duplicate cross-broker ticks when symbol is assigned to the other provider
     1. Updates in-memory price bus
-    2. Updates decoupled background contract engine (triggers SL/Target independent of UI screen)
+    2. Updates decoupled background contract engine, PaperTradeDaemon & LiveTradeDaemon
     3. Queues tick for batch DB insert
     4. Dispatches tick to UI clients with ZERO latency
     """
+    global _accepted_tick_last_log_min
     try:
         symbol = tick.get("symbol")
         if not symbol:
             return
+        # Route pure .2 Market Depth packets directly to market_depth table (never touch LTP/candle/daemon buses)
+        if tick.get("packet_type") == "depth":
+            enqueue_depth_for_db(
+                symbol=symbol,
+                bids=tick.get("bids") or [],
+                asks=tick.get("asks") or [],
+                total_buy_qty=int(tick.get("total_buy_qty") or 0),
+                total_sell_qty=int(tick.get("total_sell_qty") or 0),
+                ltp=float(tick.get("ltp") or 0.0),
+                exchange_ts=tick.get("exchange_ts"),
+                source_broker=str(tick.get("source_broker") or "breeze"),
+            )
+            return
         if symbol in ("BSE SENSEX", "BSESEN", "BSE:SENSEX"):
             symbol = "SENSEX"
+
+        src_broker = str(tick.get("source_broker") or "").strip().lower()
+        if src_broker in ("kite", "breeze"):
+            _last_broker_symbol_tick_time[(src_broker, symbol)] = time.time()
+            try:
+                from trading_engine.adapters.broker_router import get_feed_broker_for_symbol
+                expected_broker = get_feed_broker_for_symbol(symbol)
+                if expected_broker and src_broker != expected_broker:
+                    # If expected broker has received a tick for this symbol in last 2.5s, prioritize it.
+                    # Otherwise, seamlessly fall back to connected broker tick so candle formation is never starved.
+                    last_exp_tick = _last_broker_symbol_tick_time.get((expected_broker, symbol), 0.0)
+                    if (time.time() - last_exp_tick) < 2.5:
+                        return
+                    cur_min_cb = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    cb_key = (symbol, src_broker)
+                    if _cross_broker_last_log_min.get(cb_key) != cur_min_cb:
+                        _cross_broker_last_log_min[cb_key] = cur_min_cb
+                        print(f"🔀 [CrossBrokerFallback] Accepted non-owner tick: symbol={symbol} src={src_broker} owner={expected_broker} (owner silent >=2.5s)", flush=True)
+            except Exception as cb_err:
+                print(f"⚠️ CrossBrokerFallback check error ({symbol}): {cb_err}", flush=True)
+
         ltp = float(tick.get("price") or tick.get("last") or 0.0)
         if ltp <= 0:
             return
         ts = tick.get("timestamp") or tick.get("datetime") or datetime.now().isoformat()
+
+        if _should_drop_nifty_tick(symbol, ltp, ts) is not None:
+            return
+
+        if symbol in ("NIFTY", "NIFTY 50", "NIFTY-I"):
+            global _last_ws_nifty_px, _last_wd_nifty_px, _wd_max_drift_in_min
+            if symbol in ("NIFTY", "NIFTY 50"):
+                if src_broker in ("kite", "breeze"):
+                    _last_ws_nifty_px = ltp
+                elif src_broker == "rest_watchdog":
+                    _last_wd_nifty_px = ltp
+                if _last_ws_nifty_px > 0 and _last_wd_nifty_px > 0:
+                    _wd_max_drift_in_min = max(_wd_max_drift_in_min, abs(_last_wd_nifty_px - _last_ws_nifty_px))
+            cur_min_acc = _parse_tick_ts_ist(ts).strftime("%Y-%m-%d %H:%M")
+            acc_key = (symbol, src_broker or "unknown")
+            _accepted_tick_counts[acc_key] = _accepted_tick_counts.get(acc_key, 0) + 1
+            if cur_min_acc != _accepted_tick_last_log_min:
+                if _accepted_tick_counts:
+                    acc_summary = ", ".join(f"{s}:{b}={c}" for (s, b), c in sorted(_accepted_tick_counts.items()))
+                    print(f"📊 [TickAccepted] ({cur_min_acc}) {acc_summary} | wd_ws_max_diff={_wd_max_drift_in_min:.2f}", flush=True)
+                    _accepted_tick_counts.clear()
+                    _wd_max_drift_in_min = 0.0
+                _accepted_tick_last_log_min = cur_min_acc
 
         # Update current spot for active indices
         if symbol in ("NIFTY", "NIFTY 50", "SENSEX", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BSE:SENSEX", "BSESEN"):
@@ -3713,10 +5738,10 @@ def on_broker_websocket_tick(tick: Dict[str, Any]):
             update_live_index_spot(symbol, ltp)
 
         # 1. Update in-memory price bus
-        push_to_price_bus(symbol, ltp, ts)
+        push_to_price_bus(symbol, ltp, ts, source=src_broker.upper() if src_broker else "VPS_LIVE_FEED")
         if symbol == "SENSEX":
-            push_to_price_bus("BSE:SENSEX", ltp, ts)
-            push_to_price_bus("BSESEN", ltp, ts)
+            push_to_price_bus("BSE:SENSEX", ltp, ts, source=src_broker.upper() if src_broker else "VPS_LIVE_FEED")
+            push_to_price_bus("BSESEN", ltp, ts, source=src_broker.upper() if src_broker else "VPS_LIVE_FEED")
 
         # 2. Decoupled background SL / Target / Limit execution
         # Evaluates open positions and pending orders regardless of current UI screen
@@ -3738,40 +5763,79 @@ def on_broker_websocket_tick(tick: Dict[str, Any]):
                     "total_capital": round(paper_daemon.capital, 2),
                     "equity_capital": round(getattr(paper_daemon, "equity_capital", 20000.0), 2),
                     "commodity_capital": round(getattr(paper_daemon, "commodity_capital", 50000.0), 2),
+                    "gold_capital": round(getattr(paper_daemon, "gold_capital", 50000.0), 2),
                     "equity_available_capital": round(getattr(paper_daemon, "equity_available_capital", 20000.0), 2),
                     "commodity_available_capital": round(getattr(paper_daemon, "commodity_available_capital", 50000.0), 2),
+                    "gold_available_capital": round(getattr(paper_daemon, "gold_available_capital", 50000.0), 2),
+                    "gold_trading_enabled": bool(getattr(paper_daemon, "gold_trading_enabled", False)),
                     "blocked_capital": round(getattr(paper_daemon, "blocked_capital", 0.0), 2),
                     "available_capital": round(getattr(paper_daemon, "available_capital", paper_daemon.capital), 2),
                     "timestamp": ts
                 }
                 asyncio.run_coroutine_threadsafe(_broadcast_paper_tick(paper_packet), _server_event_loop)
-        except Exception:
-            pass
+        except Exception as ex:
+            logger.error(f"PaperDaemon on_tick error: {ex}", exc_info=True)
 
         # 2c. Autonomous Background Live Trade Daemon
         try:
             live_trade_daemon.on_tick(tick)
             if _live_websockets and _server_event_loop and not _server_event_loop.is_closed():
+                rec_active = live_trade_daemon.get_active_recommendation()
                 live_packet = {
                     "type": "LIVE_TICK",
                     "symbol": symbol,
                     "ltp": round(ltp, 2),
                     "is_armed": live_trade_daemon.is_armed,
+                    "index_live_mode": getattr(live_trade_daemon, "index_live_mode", "Disabled"),
+                    "commodity_live_mode": getattr(live_trade_daemon, "commodity_live_mode", "Disabled"),
+                    "gold_live_mode": getattr(live_trade_daemon, "gold_live_mode", "Disabled"),
                     "indices": live_trade_daemon.get_indices_list() if hasattr(live_trade_daemon, "get_indices_list") else (list(live_trade_daemon.indices.values()) if hasattr(live_trade_daemon, "indices") else []),
                     "active_trade": live_trade_daemon.active_trade,
+                    "recommendations": getattr(live_trade_daemon, "recommendations", {}),
+                    "active_recommendation": rec_active,
                     "buyer_strength": round(live_trade_daemon.buyer_strength, 1),
                     "seller_strength": round(live_trade_daemon.seller_strength, 1),
                     "capital": round(live_trade_daemon.capital, 2),
                     "blocked_capital": round(live_trade_daemon.blocked_capital, 2),
                     "available_capital": round(live_trade_daemon.available_capital, 2),
+                    "equity_capital": round(getattr(live_trade_daemon, "equity_capital", 0.0), 2),
+                    "equity_blocked_capital": round(getattr(live_trade_daemon, "equity_blocked_capital", 0.0), 2),
+                    "equity_available_capital": round(getattr(live_trade_daemon, "equity_available_capital", 0.0), 2),
+                    "commodity_capital": round(getattr(live_trade_daemon, "commodity_capital", 0.0), 2),
+                    "commodity_blocked_capital": round(getattr(live_trade_daemon, "commodity_blocked_capital", 0.0), 2),
+                    "commodity_available_capital": round(getattr(live_trade_daemon, "commodity_available_capital", 0.0), 2),
+                    "allocated_fno": round(getattr(live_trade_daemon, "allocated_fno", 0.0), 2),
+                    "available_fno": round(getattr(live_trade_daemon, "available_fno", 0.0), 2),
+                    "blocked_fno": round(getattr(live_trade_daemon, "blocked_fno", 0.0), 2),
+                    "allocated_commodity": round(getattr(live_trade_daemon, "allocated_commodity", 0.0), 2),
+                    "available_commodity": round(getattr(live_trade_daemon, "available_commodity", 0.0), 2),
+                    "blocked_commodity": round(getattr(live_trade_daemon, "blocked_commodity", 0.0), 2),
+                    "gold_capital": round(getattr(live_trade_daemon, "gold_capital", 0.0), 2),
+                    "gold_available_capital": round(getattr(live_trade_daemon, "gold_available_capital", 0.0), 2),
                     "timestamp": ts
                 }
                 asyncio.run_coroutine_threadsafe(_broadcast_live_tick(live_packet), _server_event_loop)
         except Exception:
             pass
 
-        # 3. Non-blocking queue for TimescaleDB batch insert
-        enqueue_tick_for_db(symbol, ltp, int(tick.get("volume", 0) or 0), int(tick.get("oi", 0) or 0))
+        # 3. Non-blocking buffer for high-throughput TimescaleDB bulk insert
+        enqueue_tick_for_db(
+            symbol,
+            ltp,
+            int(tick.get("volume", 0) or 0),
+            int(tick.get("oi", 0) or 0),
+            bid_price=tick.get("bid_price"),
+            ask_price=tick.get("ask_price"),
+            bid_qty=int(tick.get("bid_qty", 0) or 0),
+            ask_qty=int(tick.get("ask_qty", 0) or 0),
+            ltq=tick.get("ltq"),
+            atp=tick.get("atp"),
+            prev_oi=tick.get("prev_oi"),
+            turnover=tick.get("turnover"),
+            total_buy_qty=tick.get("total_buy_qty"),
+            total_sell_qty=tick.get("total_sell_qty"),
+            exchange_ts=tick.get("exchange_ts"),
+        )
 
         # 4. Zero-latency instant push to UI clients
         clients = get_contract_clients(symbol)
@@ -3802,24 +5866,226 @@ def get_active_broker_adapter():
         return default_breeze_adapter
 
 
-async def run_broker_websocket_stream():
+def _sync_daemon_broker_adapters(adapter=None) -> None:
+    """Attaches both Kite & Breeze singletons plus primary/execution adapters to paper & live daemons."""
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+    from trading_engine.adapters.broker_router import get_trading_adapter
+
+    if adapter is not None:
+        paper_daemon.broker_adapter = adapter
+        live_trade_daemon.broker_adapter = adapter
+        return
+
+    adapters_map = {
+        "kite": default_kite_adapter,
+        "breeze": default_breeze_adapter,
+    }
+    paper_daemon.broker_adapters = adapters_map
+    live_trade_daemon.broker_adapters = adapters_map
+    paper_daemon.broker_adapter = get_active_broker_adapter()
+    live_trade_daemon.broker_adapter = get_trading_adapter()
+
+
+def _collect_daemon_active_contracts() -> set:
+    """Collects all active option contract symbols across paper & live daemon multi-segment positions."""
+    contracts = set()
+    for daemon in (paper_daemon, live_trade_daemon):
+        active_map = getattr(daemon, "active_trades", None)
+        if isinstance(active_map, dict):
+            for pos in active_map.values():
+                if isinstance(pos, dict):
+                    if pos.get("contract"):
+                        contracts.add(pos["contract"])
+                    if pos.get("trading_symbol"):
+                        contracts.add(pos["trading_symbol"])
+        single_pos = getattr(daemon, "active_trade", None)
+        if isinstance(single_pos, dict):
+            if single_pos.get("contract"):
+                contracts.add(single_pos["contract"])
+            if single_pos.get("trading_symbol"):
+                contracts.add(single_pos["trading_symbol"])
+    return contracts
+
+
+def _partition_symbols_by_feed_broker(symbols: set) -> Dict[str, set]:
+    """Partitions desired market symbols across 'kite' and 'breeze' using BrokerRouter, with dynamic fallback to connected broker."""
+    from trading_engine.adapters.broker_router import get_feed_broker_for_symbol, classify_symbol_group
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+
+    kite_alive = bool(getattr(default_kite_adapter, "is_connected", False) and (default_kite_adapter.is_ws_alive() if hasattr(default_kite_adapter, "is_ws_alive") else True))
+    breeze_alive = bool(getattr(default_breeze_adapter, "is_connected", False) and (default_breeze_adapter.is_ws_alive() if hasattr(default_breeze_adapter, "is_ws_alive") else True))
+
+    by_broker: Dict[str, set] = {"kite": set(), "breeze": set()}
+    for sym in symbols:
+        if not sym:
+            continue
+        target = get_feed_broker_for_symbol(sym)
+        grp = classify_symbol_group(sym)
+        # Smart failover if target broker is not connected/streaming
+        # Only failover Index symbols (NIFTY, BANKNIFTY) to Breeze; keep MCX/Gold options targeted to Kite
+        if target == "kite" and not kite_alive and breeze_alive:
+            if grp not in ("mcx", "gold") or not any(ch.isdigit() for ch in sym):
+                target = "breeze"
+        elif target == "breeze" and not breeze_alive and kite_alive:
+            target = "kite"
+
+        if target not in by_broker:
+            target = "breeze" if breeze_alive else "kite"
+        by_broker[target].add(sym)
+    return by_broker
+
+
+async def run_active_position_quote_watchdog():
     """
-    Dedicated broker WebSocket manager with continuous auto-reconnection watchdog.
-    Connects to active broker WebSocket (Kite or Breeze) with ZERO REST polling.
-    Continuously monitors socket health and auto-reconnects on session refresh or network drops.
+    Guarantees active trade & benchmark prices never freeze even if WebSocket disconnects.
+    Polls live quotes via REST every 2-3 seconds for:
+    1. Active positions in PaperTradeDaemon & LiveTradeDaemon (e.g. NIFTY26N1725250PE, CRUDEOIL, etc.)
+    2. Primary benchmarks (NIFTY, CRUDEOIL, GOLD)
+    Injects ticks into on_broker_websocket_tick() so SL/Target/PnL update in real time.
     """
-    print("BrokerWebSocketStream: Initializing broker WebSocket stream watchdog (0 REST calls)...", flush=True)
+    print("ActivePositionWatchdog: Started live REST quote fallback daemon.", flush=True)
+    from trading_engine.adapters.broker_router import get_feed_adapter_for_symbol
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+
+    last_disk_save = 0.0
+
     while True:
         try:
-            adapter = get_active_broker_adapter()
-            broker = (get_secret("ACTIVE_BROKER") or "kite").strip().lower()
-            if adapter.is_configured():
-                if not adapter.is_connected:
-                    await asyncio.to_thread(adapter.connect)
-                if adapter.is_connected and not adapter.ws_connected:
-                    connected = await asyncio.to_thread(adapter.start_websocket, on_broker_websocket_tick)
-                    if connected:
-                        print(f"BrokerWebSocketStream: {broker.upper()} WebSocket stream active and connected.", flush=True)
+            now_epoch = time.time()
+            symbols_to_poll = set()
+
+            # 1. Collect active contracts and underlyings from Paper Trade Daemon
+            if hasattr(paper_daemon, "active_trades") and paper_daemon.active_trades:
+                for pos in list(paper_daemon.active_trades.values()):
+                    if pos and pos.get("contract"):
+                        symbols_to_poll.add(str(pos["contract"]).strip())
+                    if pos and pos.get("symbol"):
+                        symbols_to_poll.add(str(pos["symbol"]).strip())
+            elif getattr(paper_daemon, "active_trade", None):
+                pos = paper_daemon.active_trade
+                if pos and pos.get("contract"):
+                    symbols_to_poll.add(str(pos["contract"]).strip())
+                if pos and pos.get("symbol"):
+                    symbols_to_poll.add(str(pos["symbol"]).strip())
+
+            # 2. Collect active contracts and underlyings from Live Trade Daemon
+            if hasattr(live_trade_daemon, "active_trades") and live_trade_daemon.active_trades:
+                for pos in list(live_trade_daemon.active_trades.values()):
+                    if pos and pos.get("contract"):
+                        symbols_to_poll.add(str(pos["contract"]).strip())
+                    if pos and pos.get("trading_symbol"):
+                        symbols_to_poll.add(str(pos["trading_symbol"]).strip())
+                    if pos and pos.get("symbol"):
+                        symbols_to_poll.add(str(pos["symbol"]).strip())
+            elif getattr(live_trade_daemon, "active_trade", None):
+                pos = live_trade_daemon.active_trade
+                if pos and pos.get("contract"):
+                    symbols_to_poll.add(str(pos["contract"]).strip())
+                if pos and pos.get("trading_symbol"):
+                    symbols_to_poll.add(str(pos["trading_symbol"]).strip())
+                if pos and pos.get("symbol"):
+                    symbols_to_poll.add(str(pos["symbol"]).strip())
+
+            # 2.5 Include pinned trade symbols from registry
+            try:
+                from trading_engine.web.contract_data_manager import get_pinned_trade_symbols
+                for ps in get_pinned_trade_symbols():
+                    if ps:
+                        symbols_to_poll.add(ps)
+            except Exception:
+                pass
+
+            # 3. Always include core benchmark underlyings during their respective market sessions
+            if is_market_open_now():
+                symbols_to_poll.add("NIFTY")
+            if hasattr(paper_daemon, "is_market_open") and paper_daemon.is_market_open("MCX Commodity"):
+                symbols_to_poll.add("CRUDEOIL")
+                symbols_to_poll.add("GOLD")
+
+            # 4. Poll live quote for each symbol if not actively streaming on WebSocket
+            for sym in list(symbols_to_poll):
+                try:
+                    quote = None
+                    adapter = get_feed_adapter_for_symbol(sym)
+                    if adapter:
+                        try:
+                            quote = await asyncio.to_thread(adapter.get_quote, sym)
+                        except Exception:
+                            quote = None
+                    if not quote:
+                        if default_breeze_adapter.is_configured():
+                            try:
+                                quote = await asyncio.to_thread(default_breeze_adapter.get_quote, sym)
+                            except Exception:
+                                quote = None
+                        elif default_kite_adapter.is_configured():
+                            try:
+                                quote = await asyncio.to_thread(default_kite_adapter.get_quote, sym)
+                            except Exception:
+                                quote = None
+
+                    if quote and quote.get("price") and float(quote["price"]) > 0:
+                        ltp = float(quote["price"])
+                        tick = {
+                            "symbol": sym,
+                            "price": ltp,
+                            "last": ltp,
+                            "open": float(quote.get("open") or ltp),
+                            "high": float(quote.get("high") or ltp),
+                            "low": float(quote.get("low") or ltp),
+                            "close": float(quote.get("close") or ltp),
+                            "volume": int(quote.get("volume") or 0),
+                            "timestamp": quote.get("timestamp") or datetime.now().isoformat(),
+                            "source_broker": "rest_watchdog",
+                        }
+                        on_broker_websocket_tick(tick)
+                except Exception as sym_err:
+                    print(f"⚠️ ActivePositionWatchdog quote poll error ({sym}): {sym_err}", flush=True)
+                await asyncio.sleep(0.3)
+
+            # Periodic disk persistence of active paper state every 10 seconds
+            if now_epoch - last_disk_save >= 10.0:
+                try:
+                    if hasattr(paper_daemon, "save_state"):
+                        paper_daemon.save_state()
+                    last_disk_save = now_epoch
+                except Exception as save_err:
+                    print(f"⚠️ ActivePositionWatchdog save_state error: {save_err}", flush=True)
+
+        except Exception as e:
+            print(f"⚠️ ActivePositionWatchdog loop error: {e}", flush=True)
+
+        await asyncio.sleep(2.0)
+
+
+async def run_broker_websocket_stream():
+    """
+    Hybrid Dual-Broker WebSocket watchdog with continuous auto-reconnection.
+    Maintains authenticated REST + WebSocket sessions for BOTH Zerodha Kite and
+    ICICI Direct Breeze simultaneously whenever configured.
+    """
+    print("BrokerWebSocketStream: Initializing hybrid dual-broker WebSocket watchdog (0 REST polling)...", flush=True)
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+
+    while True:
+        try:
+            _sync_daemon_broker_adapters()
+            for broker_name, adapter in (("kite", default_kite_adapter), ("breeze", default_breeze_adapter)):
+                try:
+                    if adapter.is_configured():
+                        if not adapter.is_connected:
+                            await asyncio.to_thread(adapter.connect)
+                        ws_alive = adapter.is_ws_alive() if hasattr(adapter, "is_ws_alive") else bool(getattr(adapter, "ws_connected", False))
+                        if adapter.is_connected and not ws_alive:
+                            connected = await asyncio.to_thread(adapter.start_websocket, on_broker_websocket_tick)
+                            if connected:
+                                print(f"BrokerWebSocketStream: {broker_name.upper()} WebSocket stream active and connected.", flush=True)
+                except Exception as b_err:
+                    print(f"BrokerWebSocketStream ({broker_name.upper()}) watchdog error: {b_err}", flush=True)
         except Exception as e:
             print(f"BrokerWebSocketStream: WebSocket stream watchdog error: {e}", flush=True)
         await asyncio.sleep(15.0)
@@ -3827,40 +6093,81 @@ async def run_broker_websocket_stream():
 
 async def run_broker_subscription_manager():
     """
-    Continuous background subscription manager.
-    Ensures that ALL active positions, pending orders, core indices (NIFTY, SENSEX, BANKNIFTY),
-    and UI viewed contracts across all indices are continuously subscribed on the broker socket.
-    Uses 0 REST calls.
+    Continuous per-provider background subscription manager.
+    Maintains subscriptions for core benchmarks, rolling ATM ± 5 option strikes across
+    Index/MCX/Gold (even when no trade is active), active positions, pending orders,
+    and UI contracts — partitioned cleanly across Kite & Breeze via BrokerRouter.
     """
-    print("BrokerSubscriptionManager: Started background multi-index subscription daemon.", flush=True)
-    subscribed_symbols = set()
-    core_index_symbols = {"NIFTY", "SENSEX", "BANKNIFTY", "NIFTY-I", "CRUDEOIL", "NATURALGAS"}
+    print("BrokerSubscriptionManager: Started hybrid multi-broker subscription daemon.", flush=True)
+    from trading_engine.adapters.kite_adapter import default_kite_adapter
+    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+
+    subscribed_by_broker: Dict[str, set] = {"kite": set(), "breeze": set()}
+    failed_retry_until: Dict[tuple, float] = {}
+    prev_ws_alive: Dict[str, bool] = {"kite": False, "breeze": False}
+    core_index_symbols = {"NIFTY", "SENSEX", "NIFTY-I", "CRUDEOIL", "NATURALGAS", "GOLD"}
 
     while True:
         try:
-            adapter = get_active_broker_adapter()
-            if adapter.is_connected and adapter.ws_connected:
-                # Monitored = all open positions in contract_engine + pending orders + UI active symbols + core indices
-                engine_syms = set(contract_engine.get_monitored_symbols())
-                ui_syms = set(get_all_subscribed_symbols())
-                paper_syms = {paper_daemon.active_trade["contract"]} if (paper_daemon.active_trade and "contract" in paper_daemon.active_trade) else set()
-                desired_symbols = engine_syms | ui_syms | core_index_symbols | paper_syms
+            now_epoch = time.time()
+            engine_syms = set(contract_engine.get_monitored_symbols())
+            ui_syms = set(get_all_subscribed_symbols())
+            daemon_syms = _collect_daemon_active_contracts()
+            self_engine_syms = {c for cs in list(_self_engine_feed_clients.values()) for c in cs if c}
+            # Prioritize NIFTY (BANKNIFTY stopped per user request to reserve Breeze WebSocket slots for full NIFTY coverage)
+            rolling_atm_syms = set(_cdm.get_rolling_option_watch_symbols(
+                underlyings=["NIFTY", "SENSEX", "CRUDEOIL", "NATURALGAS", "GOLD"],
+                strike_radius=5,
+            ))
+            desired_symbols = engine_syms | ui_syms | core_index_symbols | daemon_syms | self_engine_syms | rolling_atm_syms
 
-                # Subscribe new symbols
-                to_sub = desired_symbols - subscribed_symbols
+            desired_by_broker = _partition_symbols_by_feed_broker(desired_symbols)
+
+            # High-priority redundancy: actively stream running trade + UI-viewed contracts across BOTH connected brokers
+            for active_sym in (daemon_syms | self_engine_syms | ui_syms | set(_cdm.get_pinned_trade_symbols())):
+                if active_sym:
+                    desired_by_broker.setdefault("kite", set()).add(active_sym)
+                    desired_by_broker.setdefault("breeze", set()).add(active_sym)
+            # Always subscribe NIFTY-I on Breeze WebSocket (0 REST calls) so futures basis/OI/Best-5 depth are recorded
+            desired_by_broker.setdefault("breeze", set()).add("NIFTY-I")
+
+            for broker_name, adapter in (("kite", default_kite_adapter), ("breeze", default_breeze_adapter)):
+                ws_alive = adapter.is_ws_alive() if hasattr(adapter, "is_ws_alive") else bool(getattr(adapter, "ws_connected", False))
+                if not (getattr(adapter, "is_connected", False) and ws_alive):
+                    if prev_ws_alive.get(broker_name):
+                        subscribed_by_broker[broker_name].clear()
+                    prev_ws_alive[broker_name] = False
+                    continue
+
+                if not prev_ws_alive.get(broker_name):
+                    subscribed_by_broker[broker_name].clear()
+                prev_ws_alive[broker_name] = True
+
+                want = desired_by_broker.get(broker_name, set())
+                have = subscribed_by_broker[broker_name]
+
+                to_sub = sorted(
+                    want - have,
+                    key=lambda s: (0 if s in ("NIFTY", "NIFTY-I") else (1 if s.startswith("NIFTY ") else 2), s),
+                )
                 for sym in to_sub:
+                    retry_key = (broker_name, sym)
+                    if failed_retry_until.get(retry_key, 0.0) > now_epoch:
+                        continue
                     success = await asyncio.to_thread(adapter.subscribe_feeds, sym)
                     if success:
-                        subscribed_symbols.add(sym)
+                        have.add(sym)
+                        failed_retry_until.pop(retry_key, None)
+                    else:
+                        failed_retry_until[retry_key] = now_epoch + 300.0
 
-                # Unsubscribe old (only if NOT in engine positions/orders AND NOT in UI AND NOT core)
-                to_unsub = subscribed_symbols - desired_symbols
+                to_unsub = have - want
                 for sym in to_unsub:
                     await asyncio.to_thread(adapter.unsubscribe_feeds, sym)
-                    subscribed_symbols.discard(sym)
+                    have.discard(sym)
         except Exception:
             pass
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(5.0)
 
 
 
