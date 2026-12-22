@@ -502,7 +502,16 @@ async def run_backtest_endpoint(payload: Dict[str, Any] = Body(...)):
     engine = BacktestEngine()
     strat = payload.get("strategy") or payload.get("indicator") or "Adaptive Trend Pro"
     strat_lower = strat.lower()
-    default_sizing = "compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower) else "conservative"
+    default_sizing = (
+        "cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
+        else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower) else "conservative")
+    )
+
+    raw_max_trades = payload.get("maxTradesPerDay")
+    if raw_max_trades is None:
+        raw_max_trades = payload.get("max_trades_per_day")
+    if raw_max_trades is None:
+        raw_max_trades = 4
 
     params = {
         "symbol": payload.get("symbol", "NIFTY50"),
@@ -512,9 +521,10 @@ async def run_backtest_endpoint(payload: Dict[str, Any] = Body(...)):
         "optionType": payload.get("optionType") or "ATM",
         "capital": float(payload.get("capital", 50000.0)),
         "strategy": strat,
-        "maxTradesPerDay": payload.get("maxTradesPerDay") or payload.get("max_trades_per_day") or 4,
+        "maxTradesPerDay": raw_max_trades,
         "blockedTimeSlots": payload.get("blockedTimeSlots") or payload.get("blocked_time_slots") or [],
-        "sizingMode": payload.get("sizingMode") or payload.get("sizing_mode") or default_sizing
+        "sizingMode": payload.get("sizingMode") or payload.get("sizing_mode") or default_sizing,
+        "recomputeSignals": bool(payload.get("recomputeSignals") or payload.get("recompute_signals")),
     }
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, engine.run_backtest, params)

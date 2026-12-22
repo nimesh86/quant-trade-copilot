@@ -1,0 +1,1304 @@
+{
+  "model_name": "xgboost_optvix_sf_NIFTY_cfg2_till20260630",
+  "model_type": "xgboost_multi_softprob",
+  "symbol": "NIFTY",
+  "data_source_options": "/Users/admin/Documents/Nimesh/Projects/TNNM/HistoricalData/tnnm_options.duckdb",
+  "data_source_spot": "/Users/admin/Documents/Nimesh/Projects/Self Training Engine/data/historical/raw/NIFTY_SPOT_1min_5y_raw_2021-12-19_2026-12-18.csv",
+  "train_start": "2025-06-19",
+  "train_end": "2026-06-30",
+  "train_bars": 90824,
+  "inner_fit_bars": 77105,
+  "inner_es_bars": 13624,
+  "purge_bars": 95,
+  "best_iteration": 104,
+  "barriers": {
+    "horizon": 90,
+    "t_mult": 4.5,
+    "s_mult": 2.25,
+    "t_clip": [
+      40.0,
+      120.0
+    ],
+    "s_clip": [
+      20.0,
+      65.0
+    ]
+  },
+  "hyperparameters": {
+    "n_estimators": 500,
+    "max_depth": 4,
+    "learning_rate": 0.03,
+    "min_child_weight": 50,
+    "reg_lambda": 5.0,
+    "reg_alpha": 1.0,
+    "subsample": 0.8,
+    "colsample_bytree": 0.75,
+    "objective": "multi:softprob",
+    "num_class": 3,
+    "eval_metric": "mlogloss",
+    "early_stopping_rounds": 40,
+    "random_state": 42
+  },
+  "spot_features": [
+    "rsi",
+    "vwap_dist",
+    "bollinger_width",
+    "volume_ratio",
+    "stoch_rsi_k",
+    "stoch_rsi_d",
+    "williams_r",
+    "roc_10",
+    "roc_20",
+    "adx",
+    "di_plus",
+    "di_minus",
+    "cci",
+    "ema9_20_cross",
+    "ema20_50_cross",
+    "close_above_sma200",
+    "close_vs_ema50_pct",
+    "weekly_trend_slope",
+    "pullback_in_uptrend",
+    "atr_pct",
+    "bollinger_pct",
+    "returns_1m",
+    "volatility_20",
+    "volatility_60",
+    "vol_regime",
+    "candle_body_pct",
+    "upper_shadow_pct",
+    "lower_shadow_pct",
+    "rsi_5m",
+    "rsi_15m",
+    "minutes_since_open",
+    "session_progress",
+    "day_of_week",
+    "is_first_hour",
+    "is_last_hour",
+    "volume_change",
+    "cum_volume_delta_20",
+    "mfi",
+    "days_to_expiry",
+    "ema9_dist_pct",
+    "ema20_dist_pct",
+    "macd_pct",
+    "macd_hist_pct",
+    "atr_ratio_1m_5m"
+  ],
+  "option_vix_features": [
+    "pcr_oi",
+    "pcr_vol",
+    "oi_imbalance",
+    "vol_imbalance",
+    "call_wall_dist_pct",
+    "put_wall_dist_pct",
+    "straddle_pct",
+    "atm_ce_vol_to_oi",
+    "atm_pe_vol_to_oi",
+    "pcr_oi_chg_5m",
+    "pcr_oi_chg_15m",
+    "pcr_vol_chg_5m",
+    "straddle_chg_5m",
+    "straddle_chg_15m",
+    "ce_oi_chg_15m_pct",
+    "pe_oi_chg_15m_pct",
+    "vix_chg_5m",
+    "vix_chg_15m",
+    "vix_rel_60m"
+  ],
+  "all_features": [
+    "rsi",
+    "vwap_dist",
+    "bollinger_width",
+    "volume_ratio",
+    "stoch_rsi_k",
+    "stoch_rsi_d",
+    "williams_r",
+    "roc_10",
+    "roc_20",
+    "adx",
+    "di_plus",
+    "di_minus",
+    "cci",
+    "ema9_20_cross",
+    "ema20_50_cross",
+    "close_above_sma200",
+    "close_vs_ema50_pct",
+    "weekly_trend_slope",
+    "pullback_in_uptrend",
+    "atr_pct",
+    "bollinger_pct",
+    "returns_1m",
+    "volatility_20",
+    "volatility_60",
+    "vol_regime",
+    "candle_body_pct",
+    "upper_shadow_pct",
+    "lower_shadow_pct",
+    "rsi_5m",
+    "rsi_15m",
+    "minutes_since_open",
+    "session_progress",
+    "day_of_week",
+    "is_first_hour",
+    "is_last_hour",
+    "volume_change",
+    "cum_volume_delta_20",
+    "mfi",
+    "days_to_expiry",
+    "ema9_dist_pct",
+    "ema20_dist_pct",
+    "macd_pct",
+    "macd_hist_pct",
+    "atr_ratio_1m_5m",
+    "pcr_oi",
+    "pcr_vol",
+    "oi_imbalance",
+    "vol_imbalance",
+    "call_wall_dist_pct",
+    "put_wall_dist_pct",
+    "straddle_pct",
+    "atm_ce_vol_to_oi",
+    "atm_pe_vol_to_oi",
+    "pcr_oi_chg_5m",
+    "pcr_oi_chg_15m",
+    "pcr_vol_chg_5m",
+    "straddle_chg_5m",
+    "straddle_chg_15m",
+    "ce_oi_chg_15m_pct",
+    "pe_oi_chg_15m_pct",
+    "vix_chg_5m",
+    "vix_chg_15m",
+    "vix_rel_60m"
+  ],
+  "oos_window": {
+    "start": "2026-07-01",
+    "end": "2026-12-15",
+    "bars": 39213
+  },
+  "oos_ml_metrics": {
+    "auc_macro": 0.6144,
+    "auc_call": 0.6061,
+    "auc_put": 0.6249,
+    "mlogloss": 1.0026
+  },
+  "compounding_20k_oos": {
+    "slip0.0_risk_7pct_thr0.38": {
+      "trades": 207,
+      "skipped_unaffordable": 300,
+      "c": 74,
+      "p": 133,
+      "wr": 43.96,
+      "min_lots": 1,
+      "max_lots": 25,
+      "avg_lots": 2.7,
+      "gross": 201754.0,
+      "charges": 22336.0,
+      "net": 179418.0,
+      "final_eq": 199418.0,
+      "roi_pct": 897.1,
+      "max_dd_rs": 47033.0,
+      "max_dd_pct": 85.4,
+      "pf": 1.56,
+      "monthly": {
+        "2026-07": {
+          "trades": 36,
+          "wr": 27.8,
+          "avg_lots": 1.2,
+          "net": -11455.0,
+          "end_eq": 8545.0
+        },
+        "2026-08": {
+          "trades": 27,
+          "wr": 44.4,
+          "avg_lots": 1.0,
+          "net": 3776.0,
+          "end_eq": 12321.0
+        },
+        "2026-09": {
+          "trades": 26,
+          "wr": 50.0,
+          "avg_lots": 1.0,
+          "net": 3853.0,
+          "end_eq": 16174.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.1,
+          "net": 24001.0,
+          "end_eq": 40175.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 4.6,
+          "net": 85488.0,
+          "end_eq": 125662.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 10.7,
+          "net": 73755.0,
+          "end_eq": 199418.0
+        }
+      }
+    },
+    "slip0.0_risk_7pct_thr0.40": {
+      "trades": 131,
+      "skipped_unaffordable": 0,
+      "c": 43,
+      "p": 88,
+      "wr": 47.33,
+      "min_lots": 1,
+      "max_lots": 9,
+      "avg_lots": 1.8,
+      "gross": 124641.0,
+      "charges": 11444.0,
+      "net": 113197.0,
+      "final_eq": 133197.0,
+      "roi_pct": 566.0,
+      "max_dd_rs": 20632.0,
+      "max_dd_pct": 48.5,
+      "pf": 1.98,
+      "monthly": {
+        "2026-07": {
+          "trades": 26,
+          "wr": 34.6,
+          "avg_lots": 1.1,
+          "net": -4707.0,
+          "end_eq": 15293.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.0,
+          "net": 2984.0,
+          "end_eq": 18276.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.0,
+          "net": 1679.0,
+          "end_eq": 19956.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.2,
+          "net": 14042.0,
+          "end_eq": 33998.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 3.0,
+          "net": 68129.0,
+          "end_eq": 102127.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 7.0,
+          "net": 31070.0,
+          "end_eq": 133197.0
+        }
+      }
+    },
+    "slip0.0_risk_7pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 12,
+      "avg_lots": 3.2,
+      "gross": 175520.0,
+      "charges": 10029.0,
+      "net": 165491.0,
+      "final_eq": 185491.0,
+      "roi_pct": 827.5,
+      "max_dd_rs": 38181.0,
+      "max_dd_pct": 37.5,
+      "pf": 2.48,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.3,
+          "net": -3797.0,
+          "end_eq": 16203.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.3,
+          "net": 6148.0,
+          "end_eq": 22351.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 1.8,
+          "net": 10932.0,
+          "end_eq": 33283.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 2.9,
+          "net": 57384.0,
+          "end_eq": 90667.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 6.1,
+          "net": 41355.0,
+          "end_eq": 132022.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 9.5,
+          "net": 53468.0,
+          "end_eq": 185491.0
+        }
+      }
+    },
+    "slip0.0_risk_10pct_thr0.38": {
+      "trades": 202,
+      "skipped_unaffordable": 371,
+      "c": 72,
+      "p": 130,
+      "wr": 44.55,
+      "min_lots": 1,
+      "max_lots": 44,
+      "avg_lots": 3.6,
+      "gross": 230594.0,
+      "charges": 25787.0,
+      "net": 204807.0,
+      "final_eq": 224807.0,
+      "roi_pct": 1024.0,
+      "max_dd_rs": 67992.0,
+      "max_dd_pct": 85.8,
+      "pf": 1.46,
+      "monthly": {
+        "2026-07": {
+          "trades": 32,
+          "wr": 28.1,
+          "avg_lots": 1.5,
+          "net": -12585.0,
+          "end_eq": 7415.0
+        },
+        "2026-08": {
+          "trades": 26,
+          "wr": 46.2,
+          "avg_lots": 1.0,
+          "net": 4959.0,
+          "end_eq": 12375.0
+        },
+        "2026-09": {
+          "trades": 26,
+          "wr": 50.0,
+          "avg_lots": 1.0,
+          "net": 3853.0,
+          "end_eq": 16228.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.4,
+          "net": 20460.0,
+          "end_eq": 36688.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 5.9,
+          "net": 98459.0,
+          "end_eq": 135147.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 16.2,
+          "net": 89660.0,
+          "end_eq": 224807.0
+        }
+      }
+    },
+    "slip0.0_risk_10pct_thr0.40": {
+      "trades": 129,
+      "skipped_unaffordable": 100,
+      "c": 41,
+      "p": 88,
+      "wr": 47.29,
+      "min_lots": 1,
+      "max_lots": 23,
+      "avg_lots": 3.3,
+      "gross": 297625.0,
+      "charges": 16281.0,
+      "net": 281344.0,
+      "final_eq": 301344.0,
+      "roi_pct": 1406.7,
+      "max_dd_rs": 66658.0,
+      "max_dd_pct": 61.1,
+      "pf": 2.37,
+      "monthly": {
+        "2026-07": {
+          "trades": 24,
+          "wr": 33.3,
+          "avg_lots": 1.1,
+          "net": -7914.0,
+          "end_eq": 12086.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.2,
+          "net": 4647.0,
+          "end_eq": 16732.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.5,
+          "net": 3433.0,
+          "end_eq": 20166.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.9,
+          "net": 22864.0,
+          "end_eq": 43029.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 5.9,
+          "net": 179936.0,
+          "end_eq": 222966.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 21.2,
+          "net": 78379.0,
+          "end_eq": 301344.0
+        }
+      }
+    },
+    "slip0.0_risk_10pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 21,
+      "avg_lots": 4.9,
+      "gross": 287508.0,
+      "charges": 13325.0,
+      "net": 274183.0,
+      "final_eq": 294183.0,
+      "roi_pct": 1370.9,
+      "max_dd_rs": 46915.0,
+      "max_dd_pct": 46.2,
+      "pf": 2.58,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.8,
+          "net": -4677.0,
+          "end_eq": 15323.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.5,
+          "net": 4304.0,
+          "end_eq": 19626.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 2.8,
+          "net": 19216.0,
+          "end_eq": 38842.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 4.7,
+          "net": 77070.0,
+          "end_eq": 115912.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 9.3,
+          "net": 77736.0,
+          "end_eq": 193648.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 18.0,
+          "net": 100535.0,
+          "end_eq": 294183.0
+        }
+      }
+    },
+    "slip0.0_cap_50pct_thr0.38": {
+      "trades": 221,
+      "skipped_unaffordable": 1,
+      "c": 84,
+      "p": 137,
+      "wr": 44.8,
+      "min_lots": 1,
+      "max_lots": 13,
+      "avg_lots": 1.7,
+      "gross": 112882.0,
+      "charges": 17874.0,
+      "net": 95009.0,
+      "final_eq": 115009.0,
+      "roi_pct": 475.0,
+      "max_dd_rs": 23920.0,
+      "max_dd_pct": 60.0,
+      "pf": 1.41,
+      "monthly": {
+        "2026-07": {
+          "trades": 46,
+          "wr": 34.8,
+          "avg_lots": 1.1,
+          "net": -2794.0,
+          "end_eq": 17206.0
+        },
+        "2026-08": {
+          "trades": 30,
+          "wr": 46.7,
+          "avg_lots": 1.2,
+          "net": 747.0,
+          "end_eq": 17953.0
+        },
+        "2026-09": {
+          "trades": 27,
+          "wr": 48.1,
+          "avg_lots": 1.1,
+          "net": 2698.0,
+          "end_eq": 20650.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.2,
+          "net": 13179.0,
+          "end_eq": 33829.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 2.3,
+          "net": 61658.0,
+          "end_eq": 95487.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 5.2,
+          "net": 19522.0,
+          "end_eq": 115009.0
+        }
+      }
+    },
+    "slip0.0_cap_50pct_thr0.40": {
+      "trades": 131,
+      "skipped_unaffordable": 0,
+      "c": 43,
+      "p": 88,
+      "wr": 47.33,
+      "min_lots": 1,
+      "max_lots": 5,
+      "avg_lots": 1.3,
+      "gross": 88465.0,
+      "charges": 9686.0,
+      "net": 78779.0,
+      "final_eq": 98779.0,
+      "roi_pct": 393.9,
+      "max_dd_rs": 12477.0,
+      "max_dd_pct": 60.6,
+      "pf": 1.91,
+      "monthly": {
+        "2026-07": {
+          "trades": 26,
+          "wr": 34.6,
+          "avg_lots": 1.1,
+          "net": -4567.0,
+          "end_eq": 15433.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.1,
+          "net": -17.0,
+          "end_eq": 15416.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.0,
+          "net": 1679.0,
+          "end_eq": 17096.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.0,
+          "net": 13863.0,
+          "end_eq": 30959.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 1.6,
+          "net": 52523.0,
+          "end_eq": 83482.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 3.8,
+          "net": 15296.0,
+          "end_eq": 98779.0
+        }
+      }
+    },
+    "slip0.0_cap_50pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 5,
+      "avg_lots": 1.8,
+      "gross": 95823.0,
+      "charges": 7038.0,
+      "net": 88785.0,
+      "final_eq": 108785.0,
+      "roi_pct": 443.9,
+      "max_dd_rs": 11904.0,
+      "max_dd_pct": 27.0,
+      "pf": 2.41,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.0,
+          "net": -3057.0,
+          "end_eq": 16943.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.3,
+          "net": 6148.0,
+          "end_eq": 23091.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 1.5,
+          "net": 11669.0,
+          "end_eq": 34760.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 1.9,
+          "net": 29466.0,
+          "end_eq": 64226.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 2.5,
+          "net": 22621.0,
+          "end_eq": 86847.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 4.0,
+          "net": 21938.0,
+          "end_eq": 108785.0
+        }
+      }
+    },
+    "slip0.5_risk_7pct_thr0.38": {
+      "trades": 196,
+      "skipped_unaffordable": 428,
+      "c": 69,
+      "p": 127,
+      "wr": 44.9,
+      "min_lots": 1,
+      "max_lots": 11,
+      "avg_lots": 1.7,
+      "gross": 84897.0,
+      "charges": 16476.0,
+      "net": 68421.0,
+      "final_eq": 88421.0,
+      "roi_pct": 342.1,
+      "max_dd_rs": 24574.0,
+      "max_dd_pct": 85.4,
+      "pf": 1.33,
+      "monthly": {
+        "2026-07": {
+          "trades": 32,
+          "wr": 28.1,
+          "avg_lots": 1.2,
+          "net": -12776.0,
+          "end_eq": 7224.0
+        },
+        "2026-08": {
+          "trades": 22,
+          "wr": 50.0,
+          "avg_lots": 1.0,
+          "net": 4370.0,
+          "end_eq": 11593.0
+        },
+        "2026-09": {
+          "trades": 24,
+          "wr": 50.0,
+          "avg_lots": 1.0,
+          "net": 1580.0,
+          "end_eq": 13173.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.0,
+          "net": 15589.0,
+          "end_eq": 28762.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 2.4,
+          "net": 33753.0,
+          "end_eq": 62515.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 4.7,
+          "net": 25906.0,
+          "end_eq": 88421.0
+        }
+      }
+    },
+    "slip0.5_risk_7pct_thr0.40": {
+      "trades": 131,
+      "skipped_unaffordable": 72,
+      "c": 43,
+      "p": 88,
+      "wr": 46.56,
+      "min_lots": 1,
+      "max_lots": 5,
+      "avg_lots": 1.4,
+      "gross": 73742.0,
+      "charges": 10020.0,
+      "net": 63723.0,
+      "final_eq": 83723.0,
+      "roi_pct": 318.6,
+      "max_dd_rs": 14207.0,
+      "max_dd_pct": 67.7,
+      "pf": 1.66,
+      "monthly": {
+        "2026-07": {
+          "trades": 26,
+          "wr": 30.8,
+          "avg_lots": 1.1,
+          "net": -7935.0,
+          "end_eq": 12065.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.0,
+          "net": 1425.0,
+          "end_eq": 13490.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.0,
+          "net": 640.0,
+          "end_eq": 14130.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.0,
+          "net": 8838.0,
+          "end_eq": 22968.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 1.9,
+          "net": 45221.0,
+          "end_eq": 68189.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 4.2,
+          "net": 15534.0,
+          "end_eq": 83723.0
+        }
+      }
+    },
+    "slip0.5_risk_7pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 7,
+      "avg_lots": 2.2,
+      "gross": 99505.0,
+      "charges": 7971.0,
+      "net": 91534.0,
+      "final_eq": 111534.0,
+      "roi_pct": 457.7,
+      "max_dd_rs": 25233.0,
+      "max_dd_pct": 38.8,
+      "pf": 2.1,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.3,
+          "net": -4706.0,
+          "end_eq": 15294.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.0,
+          "net": 3532.0,
+          "end_eq": 18825.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 1.4,
+          "net": 10421.0,
+          "end_eq": 29246.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 2.0,
+          "net": 30546.0,
+          "end_eq": 59792.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 3.8,
+          "net": 21515.0,
+          "end_eq": 81307.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 5.5,
+          "net": 30227.0,
+          "end_eq": 111534.0
+        }
+      }
+    },
+    "slip0.5_risk_10pct_thr0.38": {
+      "trades": 192,
+      "skipped_unaffordable": 559,
+      "c": 69,
+      "p": 123,
+      "wr": 45.31,
+      "min_lots": 1,
+      "max_lots": 28,
+      "avg_lots": 2.8,
+      "gross": 142103.0,
+      "charges": 20941.0,
+      "net": 121162.0,
+      "final_eq": 141162.0,
+      "roi_pct": 605.8,
+      "max_dd_rs": 49099.0,
+      "max_dd_pct": 85.1,
+      "pf": 1.36,
+      "monthly": {
+        "2026-07": {
+          "trades": 31,
+          "wr": 25.8,
+          "avg_lots": 1.4,
+          "net": -14483.0,
+          "end_eq": 5517.0
+        },
+        "2026-08": {
+          "trades": 19,
+          "wr": 57.9,
+          "avg_lots": 1.0,
+          "net": 6160.0,
+          "end_eq": 11677.0
+        },
+        "2026-09": {
+          "trades": 24,
+          "wr": 50.0,
+          "avg_lots": 1.0,
+          "net": 1580.0,
+          "end_eq": 13256.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.2,
+          "net": 20792.0,
+          "end_eq": 34049.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 4.4,
+          "net": 60266.0,
+          "end_eq": 94315.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 10.4,
+          "net": 46847.0,
+          "end_eq": 141162.0
+        }
+      }
+    },
+    "slip0.5_risk_10pct_thr0.40": {
+      "trades": 129,
+      "skipped_unaffordable": 100,
+      "c": 41,
+      "p": 88,
+      "wr": 47.29,
+      "min_lots": 1,
+      "max_lots": 8,
+      "avg_lots": 1.5,
+      "gross": 90269.0,
+      "charges": 10315.0,
+      "net": 79953.0,
+      "final_eq": 99953.0,
+      "roi_pct": 399.8,
+      "max_dd_rs": 22481.0,
+      "max_dd_pct": 69.2,
+      "pf": 1.76,
+      "monthly": {
+        "2026-07": {
+          "trades": 24,
+          "wr": 33.3,
+          "avg_lots": 1.1,
+          "net": -8553.0,
+          "end_eq": 11447.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.0,
+          "net": 1425.0,
+          "end_eq": 12872.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.0,
+          "net": 640.0,
+          "end_eq": 13512.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.0,
+          "net": 7275.0,
+          "end_eq": 20787.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 2.0,
+          "net": 56356.0,
+          "end_eq": 77143.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 6.8,
+          "net": 22811.0,
+          "end_eq": 99953.0
+        }
+      }
+    },
+    "slip0.5_risk_10pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 18,
+      "avg_lots": 4.5,
+      "gross": 241859.0,
+      "charges": 12462.0,
+      "net": 229396.0,
+      "final_eq": 249396.0,
+      "roi_pct": 1147.0,
+      "max_dd_rs": 45173.0,
+      "max_dd_pct": 46.3,
+      "pf": 2.38,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.7,
+          "net": -5114.0,
+          "end_eq": 14886.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.5,
+          "net": 3982.0,
+          "end_eq": 18868.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 2.6,
+          "net": 18763.0,
+          "end_eq": 37630.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 4.4,
+          "net": 71197.0,
+          "end_eq": 108827.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 8.3,
+          "net": 56066.0,
+          "end_eq": 164893.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 15.5,
+          "net": 84504.0,
+          "end_eq": 249396.0
+        }
+      }
+    },
+    "slip0.5_cap_50pct_thr0.38": {
+      "trades": 218,
+      "skipped_unaffordable": 58,
+      "c": 82,
+      "p": 136,
+      "wr": 44.5,
+      "min_lots": 1,
+      "max_lots": 8,
+      "avg_lots": 1.3,
+      "gross": 59335.0,
+      "charges": 15805.0,
+      "net": 43530.0,
+      "final_eq": 63531.0,
+      "roi_pct": 217.7,
+      "max_dd_rs": 16977.0,
+      "max_dd_pct": 70.5,
+      "pf": 1.24,
+      "monthly": {
+        "2026-07": {
+          "trades": 43,
+          "wr": 32.6,
+          "avg_lots": 1.1,
+          "net": -6608.0,
+          "end_eq": 13392.0
+        },
+        "2026-08": {
+          "trades": 30,
+          "wr": 46.7,
+          "avg_lots": 1.1,
+          "net": 2384.0,
+          "end_eq": 15776.0
+        },
+        "2026-09": {
+          "trades": 27,
+          "wr": 48.1,
+          "avg_lots": 1.1,
+          "net": 1022.0,
+          "end_eq": 16798.0
+        },
+        "2026-10": {
+          "trades": 52,
+          "wr": 46.2,
+          "avg_lots": 1.1,
+          "net": 12727.0,
+          "end_eq": 29525.0
+        },
+        "2026-11": {
+          "trades": 50,
+          "wr": 48.0,
+          "avg_lots": 1.6,
+          "net": 30200.0,
+          "end_eq": 59725.0
+        },
+        "2026-12": {
+          "trades": 16,
+          "wr": 50.0,
+          "avg_lots": 2.8,
+          "net": 3806.0,
+          "end_eq": 63531.0
+        }
+      }
+    },
+    "slip0.5_cap_50pct_thr0.40": {
+      "trades": 131,
+      "skipped_unaffordable": 24,
+      "c": 43,
+      "p": 88,
+      "wr": 47.33,
+      "min_lots": 1,
+      "max_lots": 3,
+      "avg_lots": 1.1,
+      "gross": 52231.0,
+      "charges": 9106.0,
+      "net": 43124.0,
+      "final_eq": 63124.0,
+      "roi_pct": 215.6,
+      "max_dd_rs": 14388.0,
+      "max_dd_pct": 71.2,
+      "pf": 1.53,
+      "monthly": {
+        "2026-07": {
+          "trades": 26,
+          "wr": 34.6,
+          "avg_lots": 1.0,
+          "net": -6763.0,
+          "end_eq": 13237.0
+        },
+        "2026-08": {
+          "trades": 24,
+          "wr": 41.7,
+          "avg_lots": 1.1,
+          "net": -705.0,
+          "end_eq": 12531.0
+        },
+        "2026-09": {
+          "trades": 16,
+          "wr": 43.8,
+          "avg_lots": 1.0,
+          "net": 640.0,
+          "end_eq": 13172.0
+        },
+        "2026-10": {
+          "trades": 31,
+          "wr": 51.6,
+          "avg_lots": 1.0,
+          "net": 8838.0,
+          "end_eq": 22010.0
+        },
+        "2026-11": {
+          "trades": 28,
+          "wr": 60.7,
+          "avg_lots": 1.2,
+          "net": 33442.0,
+          "end_eq": 55451.0
+        },
+        "2026-12": {
+          "trades": 6,
+          "wr": 50.0,
+          "avg_lots": 2.0,
+          "net": 7673.0,
+          "end_eq": 63124.0
+        }
+      }
+    },
+    "slip0.5_cap_50pct_thr0.42": {
+      "trades": 81,
+      "skipped_unaffordable": 0,
+      "c": 27,
+      "p": 54,
+      "wr": 51.85,
+      "min_lots": 1,
+      "max_lots": 4,
+      "avg_lots": 1.4,
+      "gross": 66531.0,
+      "charges": 6256.0,
+      "net": 60275.0,
+      "final_eq": 80275.0,
+      "roi_pct": 301.4,
+      "max_dd_rs": 9606.0,
+      "max_dd_pct": 30.9,
+      "pf": 2.17,
+      "monthly": {
+        "2026-07": {
+          "trades": 11,
+          "wr": 27.3,
+          "avg_lots": 1.0,
+          "net": -3772.0,
+          "end_eq": 16228.0
+        },
+        "2026-08": {
+          "trades": 11,
+          "wr": 54.5,
+          "avg_lots": 1.3,
+          "net": 5239.0,
+          "end_eq": 21467.0
+        },
+        "2026-09": {
+          "trades": 14,
+          "wr": 57.1,
+          "avg_lots": 1.4,
+          "net": 11274.0,
+          "end_eq": 32741.0
+        },
+        "2026-10": {
+          "trades": 24,
+          "wr": 58.3,
+          "avg_lots": 1.3,
+          "net": 16185.0,
+          "end_eq": 48925.0
+        },
+        "2026-11": {
+          "trades": 19,
+          "wr": 47.4,
+          "avg_lots": 1.7,
+          "net": 15309.0,
+          "end_eq": 64234.0
+        },
+        "2026-12": {
+          "trades": 2,
+          "wr": 100.0,
+          "avg_lots": 3.0,
+          "net": 16040.0,
+          "end_eq": 80275.0
+        }
+      }
+    }
+  },
+  "created_at": "2026-12-22T19:34:33"
+}

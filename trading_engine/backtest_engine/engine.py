@@ -29,25 +29,47 @@ class BacktestEngine:
         self.replayer = replayer or BacktestReplayer(feeder=self.feeder)
 
     @staticmethod
-    def _normalize_blocked_slots(raw_slots: Any) -> List[Tuple[str, str]]:
+    def _normalize_time_str(t_str: Any) -> str:
+        """Normalizes time string e.g. '9:15' -> '09:15', '9:5' -> '09:05'."""
+        try:
+            s = str(t_str).strip()
+            parts = s.split(":")
+            if len(parts) >= 2:
+                h = parts[0].strip().zfill(2)
+                m = parts[1].strip().zfill(2)
+                return f"{h}:{m}"
+        except Exception:
+            pass
+        return str(t_str).strip()
+
+    @classmethod
+    def _normalize_blocked_slots(cls, raw_slots: Any) -> List[Tuple[str, str]]:
         norm: List[Tuple[str, str]] = []
-        if not raw_slots or not isinstance(raw_slots, list):
+        if not raw_slots:
+            return norm
+        if isinstance(raw_slots, str):
+            raw_slots = [raw_slots]
+        if not isinstance(raw_slots, list):
             return norm
         for slot in raw_slots:
             if isinstance(slot, (list, tuple)) and len(slot) >= 2:
-                s, e = str(slot[0]).strip()[:5], str(slot[1]).strip()[:5]
+                s = cls._normalize_time_str(slot[0])
+                e = cls._normalize_time_str(slot[1])
                 if s and e and s <= e:
                     norm.append((s, e))
             elif isinstance(slot, dict):
-                s = str(slot.get("start") or slot.get("from") or slot.get("fromTime") or "").strip()[:5]
-                e = str(slot.get("end") or slot.get("to") or slot.get("toTime") or "").strip()[:5]
+                s = cls._normalize_time_str(slot.get("start") or slot.get("from") or slot.get("fromTime") or "")
+                e = cls._normalize_time_str(slot.get("end") or slot.get("to") or slot.get("toTime") or "")
                 if s and e and s <= e:
                     norm.append((s, e))
-            elif isinstance(slot, str) and "-" in slot:
-                parts = slot.split("-")
-                s, e = parts[0].strip()[:5], parts[1].strip()[:5]
-                if s and e and s <= e:
-                    norm.append((s, e))
+            elif isinstance(slot, str):
+                sep = "-" if "-" in slot else ("to" if "to" in slot.lower() else None)
+                if sep:
+                    parts = slot.split(sep, 1)
+                    s = cls._normalize_time_str(parts[0])
+                    e = cls._normalize_time_str(parts[1])
+                    if s and e and s <= e:
+                        norm.append((s, e))
         return norm
 
     def run_backtest(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -72,9 +94,35 @@ class BacktestEngine:
         capital = float(params.get("capital") or 50000.0)
         strategy = str(params.get("strategy") or params.get("indicator") or params.get("strategy_name") or "Adaptive Trend Pro").strip()
 
-        # Route to AI-Trader Dual XGBoost + Macro engine if selected
+        # Route to Opt+VIX Scale-Free CFG2 engine (fixed ATR SL/Target, Trailing SL DISABLED)
         strat_lower = strategy.lower()
-        if "xgboost" in strat_lower or "ai_trader" in strat_lower or "dual_xgboost_macro" in strat_lower or "78l" in strat_lower:
+        sym_upper = symbol.upper()
+        is_nifty = sym_upper in ("NIFTY", "NIFTY50", "NIFTY 50")
+        if ("optvix" in strat_lower or "opt_vix" in strat_lower) or (is_nifty and "auto" in strat_lower):
+            from trading_engine.backtest_engine.optvix_sf_engine import OptVixSFBacktestEngine
+            results = OptVixSFBacktestEngine.run(params)
+            self._record_execution_log(results.get("executionLogEntry"))
+            return results
+
+        # Route to AI-Trader Dual XGBoost + Macro engine if selected, multi-symbol, auto-select, or for commodity futures
+        raw_symbols = params.get("symbols")
+        is_multi = (isinstance(raw_symbols, list) and len(raw_symbols) > 1) or ("ALL" in str(raw_symbols).upper()) or (sym_upper == "ALL")
+        if (
+            is_multi
+            or "auto" in strat_lower
+            or "xgboost" in strat_lower
+            or "ai_trader" in strat_lower
+            or "dual_xgboost_macro" in strat_lower
+            or "dual_xgboost_sensex" in strat_lower
+            or "78l" in strat_lower
+            or sym_upper in (
+                "NIFTY", "NIFTY50", "NIFTY 50",
+                "BANKNIFTY", "BANKNIFTY-I", "NIFTY BANK", "CNXBAN", "NIFTYBANK",
+                "SENSEX", "BSESEN", "BSE_SENSEX",
+                "CRUDEOIL", "CRUDEOILM", "MCX_CRUDEOIL",
+                "GOLD", "GOLDM", "MCX_GOLD"
+            )
+        ):
             from trading_engine.backtest_engine.ai_trader_engine import AITraderBacktestEngine
             results = AITraderBacktestEngine.run(params)
             self._record_execution_log(results.get("executionLogEntry"))
@@ -95,7 +143,8 @@ class BacktestEngine:
         enable_hammer = bool(params.get("enable_hammer_reversal", False))
         enable_sr = bool(params.get("enable_sr_zones", False))
         rf = float(params.get("risk_factor", 0.5))
-        max_trades = int(params.get("max_trades_per_day") or params.get("maxTradesPerDay") or 4)
+        raw_m = params.get("max_trades_per_day") if params.get("max_trades_per_day") is not None else params.get("maxTradesPerDay")
+        max_trades = int(raw_m) if raw_m is not None and str(raw_m).lower() not in ("0", "all", "none", "uncapped") else 0
         raw_blocked = params.get("blockedTimeSlots") or params.get("blocked_time_slots") or [["09:15", "10:05"]]
         norm_blocked = self._normalize_blocked_slots(raw_blocked)
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "conservative").strip()

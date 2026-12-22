@@ -49,9 +49,28 @@ async def run_quant_backtest(payload: Dict[str, Any] = Body(...)) -> Dict[str, A
     # Normalize input parameter keys
     date_from = payload.get("dateFrom") or payload.get("startDate") or "2026-10-29"
     date_to = payload.get("dateTo") or payload.get("endDate") or "2026-10-30"
-    symbol = payload.get("symbol") or "NIFTY50"
     option_type = payload.get("optionType") or "ATM"
     capital = float(payload.get("capital") or 50000.0)
+
+    raw_symbols = payload.get("symbols")
+    if not raw_symbols:
+        raw_symbols = payload.get("symbol") or "NIFTY50"
+    if isinstance(raw_symbols, str):
+        symbols = [s.strip().upper() for s in raw_symbols.split(",") if s.strip()]
+    elif isinstance(raw_symbols, list):
+        symbols = [str(s).strip().upper() for s in raw_symbols if str(s).strip()]
+    else:
+        symbols = ["NIFTY50"]
+
+    raw_segments = payload.get("segments")
+    if not raw_segments:
+        raw_segments = payload.get("segment") or "NSE"
+    if isinstance(raw_segments, str):
+        segments = [s.strip().upper() for s in raw_segments.split(",") if s.strip()]
+    elif isinstance(raw_segments, list):
+        segments = [str(s).strip().upper() for s in raw_segments if str(s).strip()]
+    else:
+        segments = ["NSE"]
     
     strat = payload.get("strategy") or payload.get("indicator")
     if not strat and isinstance(payload.get("strategies"), list) and payload.get("strategies"):
@@ -60,25 +79,83 @@ async def run_quant_backtest(payload: Dict[str, Any] = Body(...)) -> Dict[str, A
         strat = payload["indicators"][0]
     strategy = strat or "Adaptive Trend Pro"
     strat_lower = strategy.lower()
-    default_sizing = "compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower) else "conservative"
+    default_sizing = (
+        "cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
+        else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower or "auto" in strat_lower) else "conservative")
+    )
+
+    raw_max_trades = payload.get("maxTradesPerDay")
+    if raw_max_trades is None:
+        raw_max_trades = payload.get("max_trades_per_day")
+    if raw_max_trades is None:
+        raw_max_trades = 4
 
     params = {
-        "symbol": symbol,
-        "segment": payload.get("segment", "NSE"),
+        "symbols": symbols,
+        "symbol": symbols[0] if len(symbols) == 1 else ("ALL" if "ALL" in symbols else ", ".join(symbols)),
+        "segments": segments,
+        "segment": segments[0] if len(segments) == 1 else ("ALL" if "ALL" in segments else ", ".join(segments)),
         "dateFrom": date_from,
         "dateTo": date_to,
         "optionType": option_type,
         "capital": capital,
         "strategy": strategy,
-        "maxTradesPerDay": payload.get("maxTradesPerDay") or payload.get("max_trades_per_day") or 4,
+        "maxTradesPerDay": raw_max_trades,
         "blockedTimeSlots": payload.get("blockedTimeSlots") or payload.get("blocked_time_slots") or [],
-        "sizingMode": payload.get("sizingMode") or payload.get("sizing_mode") or default_sizing
+        "sizingMode": payload.get("sizingMode") or payload.get("sizing_mode") or default_sizing,
+        "recomputeSignals": bool(payload.get("recomputeSignals") or payload.get("recompute_signals")),
     }
 
     try:
         engine = BacktestEngine()
         loop = asyncio.get_running_loop()
         results = await loop.run_in_executor(None, engine.run_backtest, params)
+
+        # Attach days-remaining-to-expiry per trade date for NIFTY (N), SENSEX (S), CRUDE (C)
+        try:
+            import os, psycopg2
+            from dotenv import load_dotenv
+            from trading_engine.quant_core.option_pricing import (
+                resolve_nse_equity_expiry,
+                resolve_mcx_crude_expiry,
+            )
+            load_dotenv(".env")
+            db_expiries = {"NIFTY": [], "SENSEX": [], "CRUDEOIL": []}
+            if os.getenv("DATABASE_URL"):
+                try:
+                    con = psycopg2.connect(os.environ["DATABASE_URL"])
+                    cur = con.cursor()
+                    for und in ("NIFTY", "SENSEX", "CRUDEOIL"):
+                        cur.execute(
+                            "SELECT DISTINCT expiry FROM option_chain WHERE underlying=%s AND expiry IS NOT NULL ORDER BY expiry",
+                            (und,),
+                        )
+                        db_expiries[und] = [r[0] for r in cur.fetchall()]
+                    con.close()
+                except Exception:
+                    pass
+
+            def _next_dte(und: str, d_date, d_dt):
+                for exp_d in db_expiries.get(und, []):
+                    if exp_d >= d_date:
+                        return (exp_d - d_date).days
+                if und == "CRUDEOIL":
+                    return max(0, (resolve_mcx_crude_expiry(d_dt) - d_date).days)
+                return max(0, (resolve_nse_equity_expiry(und, d_dt) - d_date).days)
+
+            unique_dates = sorted({t.get("date") for t in (results.get("trades") or []) if t.get("date")})
+            dte_map = {}
+            for d_str in unique_dates:
+                d_dt = datetime.strptime(d_str, "%Y-%m-%d").replace(hour=10, minute=0)
+                d_date = d_dt.date()
+                dte_map[d_str] = {
+                    "N": _next_dte("NIFTY", d_date, d_dt),
+                    "S": _next_dte("SENSEX", d_date, d_dt),
+                    "C": _next_dte("CRUDEOIL", d_date, d_dt),
+                }
+            results["expiryDteByDate"] = dte_map
+        except Exception:
+            results["expiryDteByDate"] = {}
 
         # Persist to quant_studio_state.json, last_backtest.json, and quant_studio_model.json
         try:
@@ -129,6 +206,25 @@ async def get_quant_candles(
     clean_sym = symbol.strip().upper()
     date_str = date.strip()[:10]
     
+    # MCX CRUDEOIL candles lookup
+    if "CRUDE" in clean_sym:
+        from trading_engine.backtest_engine.ai_trader_engine import AITraderBacktestEngine
+        df = AITraderBacktestEngine.load_crude_candles(date_str, date_str, warmup_days=0)
+        candles = []
+        if not df.empty:
+            day_df = df[df["datetime"].astype(str).str.startswith(date_str)]
+            for _, r in day_df.iterrows():
+                candles.append({
+                    "time": str(r["datetime"])[:16],
+                    "timestamp": str(r["datetime"]),
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r.get("volume", 0))
+                })
+        return {"symbol": "CRUDEOIL", "date": date_str, "candles": candles}
+
     # If spot underlying requested
     if clean_sym in ["NIFTY", "NIFTY50", "BANKNIFTY", "SENSEX", "FINNIFTY"]:
         df = _backtest_engine.feeder.load_spot_candles(clean_sym, date_str, date_str)

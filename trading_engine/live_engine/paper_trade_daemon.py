@@ -109,6 +109,8 @@ class PaperTradeDaemon:
         self.commodity_strategy: str = "dual_xgboost_macro"
         self.gold_strategy: str = "dual_xgboost_macro"
 
+
+
         self.equity_blocked_time_slots = [["09:15", "10:05"]]
         self.commodity_blocked_time_slots = [["09:15", "10:05"]]
         self.gold_blocked_time_slots: List[List[str]] = []
@@ -2960,7 +2962,61 @@ class PaperTradeDaemon:
 
         # Segment-specific active position check: do not enter if equity trade is already active
         if hasattr(self, "active_trades") and "equity" in self.active_trades:
+            _eq_pos = self.active_trades.get("equity")
+            from trading_engine.core.sync_switches import is_switch_enabled
+            if (
+                _eq_pos
+                and str(_eq_pos.get("strategy") or "").startswith("NMS_SUPERTREND")
+                and is_switch_enabled("s05_nms_supertrend_3m_nifty", True)
+            ):
+                from trading_engine.quant_core.strategies.nms_supertrend import evaluate_nms_nifty_live
+                _leg_states = getattr(self, "_nms_nifty_leg_states", None)
+                if _leg_states is None:
+                    _leg_states = {}
+                    self._nms_nifty_leg_states = _leg_states
+                _nms_res = evaluate_nms_nifty_live(
+                    now=now,
+                    leg_states=_leg_states,
+                    active_opt_type=_eq_pos.get("option_type"),
+                    spot_bars=self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50"),
+                )
+                if _nms_res and _nms_res.get("action") == "EXIT":
+                    self._close_active_trade(
+                        reason=_nms_res["exit_reason"],
+                        exit_price=_nms_res["exit_price"],
+                        exit_time=now,
+                        trade_to_close=_eq_pos,
+                    )
+            elif (
+                _eq_pos
+                and str(_eq_pos.get("strategy") or "").startswith("MULTI_EDGE_SNIPER_V2")
+                and is_switch_enabled("s07_multi_edge_sniper_5m_nifty", True)
+            ):
+                from trading_engine.quant_core.strategies.multi_edge_sniper import (
+                    MultiEdgeSniperState,
+                    evaluate_sniper_nifty_live,
+                )
+                _snp_state = getattr(self, "_sniper_nifty_state", None)
+                if _snp_state is None:
+                    _snp_state = MultiEdgeSniperState()
+                    self._sniper_nifty_state = _snp_state
+                _snp_res = evaluate_sniper_nifty_live(
+                    now=now,
+                    state=_snp_state,
+                    active_strategy_name=_eq_pos.get("strategy"),
+                    today_bars=self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50"),
+                )
+                if _snp_res and _snp_res.get("action") == "EXIT":
+                    _cur_opt = float(_eq_pos.get("current_price") or _eq_pos["entry_price"])
+                    self._close_active_trade(
+                        reason=_snp_res["exit_reason"],
+                        exit_price=_cur_opt,
+                        exit_time=now,
+                        trade_to_close=_eq_pos,
+                    )
             return
+
+
 
         # Gating 1: Blocked Time Slots (independent Index blocked time window)
         if self._is_time_in_slot(now, getattr(self, "equity_blocked_time_slots", self.blocked_time_slots)):
@@ -2970,10 +3026,11 @@ class PaperTradeDaemon:
         if now.hour > 14 or (now.hour == 14 and now.minute > 15):
             return
 
-        # Gating 3: Cooldown Gating (Unified SSOT from NIFTY_CONFIG)
-        if self.last_equity_exit_time:
+        # Gating 3: Cooldown Gating (Unified SSOT from NIFTY_CONFIG, NIFTY-specific)
+        _nifty_exit_dt = getattr(self, "last_nifty_exit_time", None)
+        if _nifty_exit_dt:
             cooldown_m = self.strategy_evaluator.NIFTY_CONFIG.get("cooldown_seconds", 600) / 60.0
-            mins_since = (now - self.last_equity_exit_time).total_seconds() / 60.0
+            mins_since = (now - _nifty_exit_dt).total_seconds() / 60.0
             if mins_since < cooldown_m:
                 return
 
@@ -2988,7 +3045,103 @@ class PaperTradeDaemon:
         self._evaluate_strategy_signal(now)
 
     def _evaluate_strategy_signal(self, now: datetime):
-        """Evaluates Dual XGBoost + Macro high-edge setups via Unified Strategy Evaluator."""
+        """Evaluates Opt+VIX SF CFG2 (SSOT), Dual XGBoost + Macro, NMS Supertrend 3m, or Multi-Edge Sniper v2 setups."""
+        eq_strat = str(getattr(self, "equity_strategy", "") or "").lower()
+        if "optvix" in eq_strat or "opt_vix" in eq_strat:
+            try:
+                from trading_engine.backtest_engine.optvix_sf_engine import _load_model, _load_spot_and_options_from_db
+                from trading_engine.quant_core.strategies.optvix_sf_core import evaluate_optvix_sf_live_signal
+                hm_now = now.strftime("%H:%M")
+                if "09:20" <= hm_now <= "15:00":
+                    today_s = now.strftime("%Y-%m-%d")
+                    merged_df, _ = _load_spot_and_options_from_db(today_s, today_s)
+                    sig_res = evaluate_optvix_sf_live_signal(merged_df, _load_model())
+                    if sig_res.get("sig", 0) in (1, 2):
+                        p_dir = sig_res["p_call"] if sig_res["sig"] == 1 else sig_res["p_put"]
+                        logger.info(
+                            f"🧪 [OPTVIX-SF PAPER SIGNAL] {sig_res['direction']} | Spot: {sig_res['spot_price']:.2f} | "
+                            f"P={p_dir:.3f} | T={sig_res['target_pts']} SL={sig_res['sl_pts']} | Trail=OFF"
+                        )
+                        self._open_paper_trade(
+                            direction=sig_res["direction"],
+                            strategy_name="Opt+VIX Scale-Free CFG2",
+                            probability=f"{p_dir*100:.1f}%",
+                            spot_price=float(sig_res["spot_price"]),
+                            now=now,
+                        )
+                        if getattr(self, "active_trade", None) and self.active_trade.get("strategy") == "Opt+VIX Scale-Free CFG2":
+                            self.active_trade["trailing_sl_disabled"] = True
+                            self.active_trade["spot_target"] = sig_res["spot_target"]
+                            self.active_trade["spot_sl"] = sig_res["spot_sl"]
+            except Exception as e:
+                logger.warning(f"Opt+VIX-SF Paper evaluation error: {e}")
+            return
+
+        from trading_engine.core.sync_switches import is_switch_enabled
+        use_nms = is_switch_enabled("s05_nms_supertrend_3m_nifty", True)
+        use_sniper = is_switch_enabled("s07_multi_edge_sniper_5m_nifty", True)
+        if use_nms or use_sniper:
+            if use_nms:
+                from trading_engine.quant_core.strategies.nms_supertrend import evaluate_nms_nifty_live
+                _leg_states = getattr(self, "_nms_nifty_leg_states", None)
+                if _leg_states is None:
+                    _leg_states = {}
+                    self._nms_nifty_leg_states = _leg_states
+                _nms_res = evaluate_nms_nifty_live(
+                    now=now,
+                    leg_states=_leg_states,
+                    active_opt_type=None,
+                    spot_bars=self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50"),
+                )
+                if _nms_res and _nms_res.get("action") == "BUY":
+                    nifty_bars = self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50") or []
+                    spot_px = float(nifty_bars[-1]["close"]) if nifty_bars else 0.0
+                    logger.info(
+                        f"🎯 [NMS 3M PAPER SIGNAL] {_nms_res['direction']} | ATR%: {_nms_res['atr_pct']}% | OptPx: ₹{_nms_res['entry_price']:.2f}"
+                    )
+                    self._open_paper_trade(
+                        direction=_nms_res["direction"],
+                        strategy_name="NMS_SUPERTREND_3M",
+                        probability=f"ATR {_nms_res['atr_pct']}%",
+                        spot_price=spot_px,
+                        now=now,
+                    )
+                    if getattr(self, "active_trade", None) and self.active_trade.get("strategy") == "NMS_SUPERTREND_3M":
+                        actual_entry = float(self.active_trade.get("entry_price") or _nms_res["entry_price"])
+                        self.active_trade["target"] = 99999.0
+                        self.active_trade["sl"] = round(actual_entry * 0.85, 2)
+                    return
+            if use_sniper:
+                from trading_engine.quant_core.strategies.multi_edge_sniper import (
+                    MultiEdgeSniperState,
+                    evaluate_sniper_nifty_live,
+                )
+                _snp_state = getattr(self, "_sniper_nifty_state", None)
+                if _snp_state is None:
+                    _snp_state = MultiEdgeSniperState()
+                    self._sniper_nifty_state = _snp_state
+                _snp_res = evaluate_sniper_nifty_live(
+                    now=now,
+                    state=_snp_state,
+                    active_strategy_name=None,
+                    today_bars=self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50"),
+                )
+                if _snp_res and _snp_res.get("action") == "BUY":
+                    logger.info(
+                        f"🎯 [SNIPER V2 PAPER SIGNAL] {_snp_res['strategy_name']} | Spot: {_snp_res['spot_price']:.2f}"
+                    )
+                    self._open_paper_trade(
+                        direction="CALL",
+                        strategy_name=_snp_res["strategy_name"],
+                        probability=f"SNIPER {_snp_res['trigger']}",
+                        spot_price=float(_snp_res["spot_price"]),
+                        now=now,
+                    )
+                    if getattr(self, "active_trade", None) and str(self.active_trade.get("strategy", "")).startswith("MULTI_EDGE_SNIPER_V2"):
+                        self.active_trade["target"] = 99999.0
+                        self.active_trade["sl"] = 0.05
+            return
+
         nifty_bars = self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50") or []
         fut_bars = self.bar_history.get("NIFTY-I") or []
         sig = self.strategy_evaluator.evaluate_nifty(nifty_bars, fut_bars=fut_bars)
@@ -3507,7 +3660,7 @@ class PaperTradeDaemon:
             broker_adapter=feed_adapter,
             use_live_bus=True,
             require_real_data=strict_real,
-            enable_smart_strike=True,
+            enable_smart_strike=False,
             allow_basket=getattr(self, "allow_basket", False),
             bars=nifty_bars_hist,
         )
@@ -4032,6 +4185,8 @@ class PaperTradeDaemon:
             self.equity_capital = round(self.equity_capital + net, 2)
             self.equity_available_capital = self.equity_capital
             self.last_equity_exit_time = exit_time
+            if str(pos.get("symbol", "")).upper() in ("NIFTY", "NIFTY 50"):
+                self.last_nifty_exit_time = exit_time
             acc_name = "Stock Fund"
             acc_cap = self.equity_capital
 
@@ -4109,8 +4264,14 @@ class PaperTradeDaemon:
         self._close_active_trade(reason="Manual Force Exit", exit_price=exit_px, exit_time=datetime.now(), trade_to_close=target_trade)
         return {"status": "success", "message": f"Active position ({target_trade.get('contract', '')}) successfully exited."}
 
-    def modify_active_trade(self, trade_id: Optional[str] = None, new_target: Optional[float] = None, new_sl: Optional[float] = None) -> Dict[str, Any]:
-        """Modifies Target and/or Stop Loss for an active paper trade with persistent disk state."""
+    def modify_active_trade(
+        self,
+        trade_id: Optional[str] = None,
+        new_target: Optional[float] = None,
+        new_sl: Optional[float] = None,
+        new_entry_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Modifies Entry Price, Target, and/or Stop Loss for an active paper trade with persistent disk state."""
         if not hasattr(self, "active_trades") or not self.active_trades:
             if not self.active_trade:
                 return {"status": "error", "message": "No active paper trade to modify"}
@@ -4130,6 +4291,28 @@ class PaperTradeDaemon:
 
         updated = False
         msg_parts = []
+        if new_entry_price is not None:
+            try:
+                new_en_val = round(float(new_entry_price), 2)
+                if new_en_val <= 0:
+                    return {"status": "error", "message": "Entry price must be greater than 0"}
+                old_en = target_trade.get("entry_price")
+                target_trade["entry_price"] = new_en_val
+                target_trade["entry_rate"] = new_en_val
+                qty = int(target_trade.get("units") or target_trade.get("quantity") or 0)
+                cur_px = float(target_trade.get("current_price") or new_en_val)
+                if qty > 0:
+                    pts = round(cur_px - new_en_val, 2)
+                    target_trade["points"] = pts
+                    target_trade["points_gained"] = pts
+                    target_trade["unrealized_pnl"] = round(pts * qty, 2)
+                    target_trade["pnl"] = round(pts * qty, 2)
+                    target_trade["blocked_margin"] = round(new_en_val * qty, 2)
+                updated = True
+                msg_parts.append(f"Entry updated from ₹{old_en} to ₹{new_en_val}")
+            except (ValueError, TypeError) as e:
+                return {"status": "error", "message": f"Invalid entry price: {e}"}
+
         if new_target is not None:
             try:
                 new_tgt_val = round(float(new_target), 2)
@@ -4176,6 +4359,11 @@ class PaperTradeDaemon:
             "target": target_trade.get("target"),
             "sl": target_trade.get("sl")
         }
+
+    def edit_closed_trade(self, trade_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Edits a closed paper trade in trade_history and recalculates PnL/capital."""
+        from trading_engine.core.trading_rules import apply_closed_trade_edits
+        return apply_closed_trade_edits(self, trade_id, updates)
 
     # ── Summary & Subtab Generation ──────────────────────────────────────────
 
