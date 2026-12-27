@@ -64,6 +64,10 @@ MODEL_CANDIDATES_BY_PROFILE = {
         PROJECT_ROOT / "models" / "saved" / "optvix_puredir_v3_NIFTY_h120_till20260630",
         PROJECT_ROOT / "self_engine" / "artifacts" / "optvix_puredir_v3_NIFTY_h120_till20260630",
     ],
+    "lt65_35": [
+        PROJECT_ROOT / "models" / "saved" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+        PROJECT_ROOT / "self_engine" / "artifacts" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+    ],
 }
 
 _CACHED_MODELS: Dict[str, Any] = {}
@@ -75,7 +79,10 @@ def _load_model(profile: str = "cfg2"):
     cands = MODEL_CANDIDATES_BY_PROFILE.get(profile, MODEL_CANDIDATES_BY_PROFILE["cfg2"])
     for p in cands:
         if p.exists():
-            if profile == "puredir_v3":
+            if profile == "lt65_35":
+                from trading_engine.quant_core.strategies.optvix_sf_core import PureDirLT6535Ensemble
+                m = PureDirLT6535Ensemble(p)
+            elif profile == "puredir_v3":
                 m = PureDirV3Ensemble(p)
             elif profile == "active_cb":
                 from catboost import CatBoostClassifier
@@ -279,14 +286,14 @@ class OptVixSFBacktestEngine:
         date_from = str(params.get("dateFrom") or params.get("startDate") or "2026-07-01").strip()
         date_to = str(params.get("dateTo") or params.get("endDate") or "2026-12-15").strip()
         capital = float(params.get("capital") or 20000.0)
-        strat_s = str(params.get("strategy") or "optvix_sf_cfg2").lower()
+        strat_s = str(params.get("strategy") or "optvix_lt65_35").lower()
         profile = resolve_optvix_profile(strat_s)
         prof_cfg = MODEL_PROFILES[profile]
         threshold = float(params.get("threshold") or prof_cfg["default_threshold"])
         margin = float(params.get("margin") if params.get("margin") is not None else prof_cfg["default_margin"])
-        sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "cap_50pct").strip().lower()
+        sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or prof_cfg.get("default_sizing_mode", "cap_50pct")).strip().lower()
         slip_per_side = float(params.get("slippage_per_side") or 0.0)
-        max_lots = int(params.get("max_lots") or 50)
+        max_lots = int(params.get("max_lots") or prof_cfg.get("default_max_lots", 50))
         broker_rate = float(params.get("broker_per_order") or 20.0)
         skip_expiry = bool(prof_cfg.get("skip_expiry", False))
         enforce_horizon = bool(prof_cfg.get("enforce_horizon", False))
@@ -299,7 +306,7 @@ class OptVixSFBacktestEngine:
         if merged.empty or not opt_lookup:
             return ScorecardGenerator.generate([], [], capital, params)
 
-        if profile == "puredir_v3":
+        if profile in ("puredir_v3", "lt65_35"):
             feat_df = compute_puredir_v3_features(merged)
             feat_cols = PUREDIR_V3_FEATURES
         else:
@@ -376,7 +383,9 @@ class OptVixSFBacktestEngine:
             elif "compounding_7pct" in sizing_mode:
                 target_lots = max(1, int((equity * 0.07) // risk_per_lot))
             else:
-                target_lots = max(1, int((equity * 0.50) // cost_per_lot))
+                from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
+                _cf = parse_cap_pct_sizing_mode(sizing_mode)
+                target_lots = max(1, int((equity * (_cf if _cf is not None else 0.50)) // cost_per_lot))
 
             lots = min(max_lots, affordable_lots, target_lots)
             qty = lots * NIFTY_LOT_SIZE
@@ -478,6 +487,7 @@ class OptVixSFBacktestEngine:
         params_out = dict(params)
         params_out["trailing_sl_enabled"] = TRAILING_SL_ENABLED
         strat_map = {
+            "lt65_35": "optvix_lt65_35",
             "puredir_v3": "optvix_puredir_v3",
             "active_cb": "optvix_sf_active_cb",
             "cfg2": "optvix_sf_cfg2",

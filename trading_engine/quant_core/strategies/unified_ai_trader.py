@@ -63,16 +63,17 @@ class UnifiedSignal:
 
 # Single Source of Truth for MCX CRUDEOIL parameters across Backtest, Paper, and Live
 CRUDE_STRATEGY_CONFIG: Dict[str, Any] = {
-    "min_ml_score": 0.36,
-    "max_chop_prob": 0.55,
+    "min_ml_score": 0.35,
+    "max_chop_prob": 0.62,
     "rsi_bull_min": 50.0,
     "rsi_bear_max": 50.0,
     "macd_hist_min": 0.15,
-    "opt_sl_pts": 15.0,
+    "opt_sl_pts": 12.0,
     "sl_u": 27.0,
-    "opt_tgt_pts": 28.0,
+    "opt_tgt_pts": 24.0,
     "tgt_u": 51.0,
-    "opt_trail_pts": 3.0,
+    "opt_trail_pts": 14.0,
+    "trail_lock_pts": 8.0,
     "trail_trig_u": 20.0,
     "trail_lock_u": 5.5,
     "delta": 0.55,
@@ -80,7 +81,7 @@ CRUDE_STRATEGY_CONFIG: Dict[str, Any] = {
     "risk_pct": 0.07,
     "brokerage_per_lot": 90.0,
     "max_lots": 50,
-    "cooldown_seconds": 900,
+    "cooldown_seconds": 300,
     "entry_start_hhmm": (9, 15),
     "entry_cutoff_hhmm": (23, 10),
     "eod_squareoff_hhmm": (23, 25),
@@ -124,12 +125,12 @@ SENSEX_STRATEGY_CONFIG: Dict[str, Any] = {
     "rsi_bull_min": 48.0,
     "rsi_bear_max": 52.0,
     "macd_hist_min": 0.05,
-    "opt_sl_pts": 28.0,
+    "opt_sl_pts": 42.0,
     "sl_u": 60.0,
-    "opt_tgt_pts": 48.0,
+    "opt_tgt_pts": 42.0,
     "tgt_u": 90.0,
-    "opt_trail_pts": 26.0,
-    "trail_lock_pts": 16.0,
+    "opt_trail_pts": 16.0,
+    "trail_lock_pts": 6.0,
     "trail_trig_u": 35.0,
     "trail_lock_u": 12.0,
     "delta": 0.52,
@@ -153,12 +154,12 @@ NIFTY_STRATEGY_CONFIG: Dict[str, Any] = {
     "max_chop_prob": 0.50,
     "rsi_bull_min": 48.0,
     "rsi_bear_max": 52.0,
-    "opt_sl_pts": 16.0,
+    "opt_sl_pts": 20.0,
     "sl_u": 30.0,
-    "opt_tgt_pts": 24.0,
+    "opt_tgt_pts": 22.0,
     "tgt_u": 40.0,
-    "opt_trail_pts": 14.0,
-    "trail_lock_pts": 6.0,
+    "opt_trail_pts": 15.0,
+    "trail_lock_pts": 8.0,
     "trail_trig_u": 18.0,
     "trail_lock_u": 8.0,
     "delta": 0.52,
@@ -168,8 +169,8 @@ NIFTY_STRATEGY_CONFIG: Dict[str, Any] = {
     "brokerage_per_lot": 40.0,
     "max_lots": 300,
     "cooldown_seconds": 900,
-    "entry_start_hhmm": (10, 5),
-    "entry_cutoff_hhmm": (14, 15),
+    "entry_start_hhmm": (9, 45),
+    "entry_cutoff_hhmm": (14, 0),
     "eod_squareoff_hhmm": (15, 15),
     "default_pause_hours": 2.0,
     "default_loss_streak_pause": 2,
@@ -516,14 +517,59 @@ class UnifiedAITraderStrategy:
         day_high = float(np.max(highs_arr))
         day_low = float(np.min(lows_arr))
 
-        overhead_res = sorted([h for h in swing_highs if h > last_c + 3.0])
-        nearest_res = overhead_res[0] if overhead_res else (day_high if day_high > last_c + 3.0 else last_c + 45.0)
+        # Cluster swing highs/lows into multi-touch Support & Resistance zones
+        zone_tol = max(6.0, last_c * 0.00035)
 
-        active_sup = sorted([l for l in swing_lows if l < last_c - 3.0], reverse=True)
-        nearest_sup = active_sup[0] if active_sup else (day_low if day_low < last_c - 3.0 else last_c - 45.0)
+        def _cluster_zones(levels: List[float]) -> List[Dict[str, Any]]:
+            if not levels:
+                return []
+            pts = sorted(levels)
+            groups: List[List[float]] = [[pts[0]]]
+            for lv in pts[1:]:
+                if lv - groups[-1][-1] <= zone_tol:
+                    groups[-1].append(lv)
+                else:
+                    groups.append([lv])
+            return [
+                {
+                    "low": round(min(g), 2),
+                    "high": round(max(g), 2),
+                    "mid": round(sum(g) / len(g), 2),
+                    "touches": len(g),
+                }
+                for g in groups
+            ]
 
-        dist_to_res = round(max(0.0, nearest_res - last_c), 2)
-        dist_to_sup = round(max(0.0, last_c - nearest_sup), 2)
+        res_zones = _cluster_zones(swing_highs)
+        sup_zones = _cluster_zones(swing_lows)
+
+        in_res_zone = any(z["touches"] >= 2 and (z["low"] - 3.0) <= last_c <= (z["high"] + 3.0) for z in res_zones)
+        in_sup_zone = any(z["touches"] >= 2 and (z["low"] - 3.0) <= last_c <= (z["high"] + 3.0) for z in sup_zones)
+
+        overhead_res_zones = [z for z in res_zones if z["low"] > last_c + 3.0]
+        if in_res_zone:
+            hit_z = next(z for z in res_zones if z["touches"] >= 2 and (z["low"] - 3.0) <= last_c <= (z["high"] + 3.0))
+            nearest_res = hit_z["high"]
+            dist_to_res = 0.0
+        elif overhead_res_zones:
+            nearest_res = overhead_res_zones[0]["low"]
+            dist_to_res = round(max(0.0, nearest_res - last_c), 2)
+        else:
+            nearest_res = day_high if day_high > last_c + 3.0 else last_c + 45.0
+            dist_to_res = round(max(0.0, nearest_res - last_c), 2)
+
+        below_sup_zones = [z for z in sup_zones if z["high"] < last_c - 3.0]
+        if in_sup_zone:
+            hit_z = next(z for z in reversed(sup_zones) if z["touches"] >= 2 and (z["low"] - 3.0) <= last_c <= (z["high"] + 3.0))
+            nearest_sup = hit_z["low"]
+            dist_to_sup = 0.0
+        elif below_sup_zones:
+            nearest_sup = below_sup_zones[-1]["high"]
+            dist_to_sup = round(max(0.0, last_c - nearest_sup), 2)
+        else:
+            nearest_sup = day_low if day_low < last_c - 3.0 else last_c - 45.0
+            dist_to_sup = round(max(0.0, last_c - nearest_sup), 2)
+
         rr_ratio_call = round(dist_to_res / max(6.0, dist_to_sup), 2)
         rr_ratio_put = round(dist_to_sup / max(6.0, dist_to_res), 2)
 
@@ -594,6 +640,10 @@ class UnifiedAITraderStrategy:
             "nearest_sup": nearest_sup,
             "dist_to_res": dist_to_res,
             "dist_to_sup": dist_to_sup,
+            "in_res_zone": in_res_zone,
+            "in_sup_zone": in_sup_zone,
+            "res_zones": [z for z in res_zones if z["touches"] >= 2][-4:],
+            "sup_zones": [z for z in sup_zones if z["touches"] >= 2][-4:],
             "rr_ratio_call": rr_ratio_call,
             "rr_ratio_put": rr_ratio_put,
             "poc_price": poc_price,
@@ -616,6 +666,36 @@ class UnifiedAITraderStrategy:
             "put_spot_move": put_spot_move,
             "put_spot_sl_move": put_spot_sl_move,
         }
+
+    @staticmethod
+    def compute_candle_trend_and_chop(closes: Any) -> Tuple[int, int, bool]:
+        """
+        Define trend from the last 21 candles and detect 50-to-21 vs 21-to-now chop.
+
+        Returns:
+            (trend_21, trend_50_to_21, is_chop_50_21)
+            - trend_21: +1 if 21-to-now is bullish, -1 if bearish, 0 if flat / < 2 bars
+            - trend_50_to_21: +1 if 50-to-21 is bullish, -1 if bearish, 0 if flat / < 50 bars
+            - is_chop_50_21: True when >= 50 bars and 50-to-21 opposes 21-to-now (chop/sideways)
+        """
+        if closes is None:
+            return 0, 0, False
+        arr = np.asarray(closes, dtype=float)
+        n = len(arr)
+        if n < 2:
+            return 0, 0, False
+
+        c_now = float(arr[-1])
+        c_21 = float(arr[-21]) if n >= 21 else float(arr[0])
+        trend_21 = 1 if c_now > c_21 else (-1 if c_now < c_21 else 0)
+
+        if n < 50:
+            return trend_21, 0, False
+
+        c_50 = float(arr[-50])
+        trend_50_to_21 = 1 if c_21 > c_50 else (-1 if c_21 < c_50 else 0)
+        is_chop_50_21 = (trend_50_to_21 * trend_21) == -1
+        return trend_21, trend_50_to_21, is_chop_50_21
 
     @staticmethod
     def evaluate_nifty_bar_decision(
@@ -659,6 +739,8 @@ class UnifiedAITraderStrategy:
         tested_ribbon_put: Optional[bool] = None,
         ema_150: Optional[float] = None,
         adx_14: float = 20.0,
+        trend_21: Optional[int] = None,
+        is_chop_50_21: bool = False,
     ) -> Tuple[Optional[str], float, Optional[str]]:
         """
         Single Source of Truth (SSOT) entry decision gate for NIFTY.
@@ -671,46 +753,62 @@ class UnifiedAITraderStrategy:
         if hm is not None and not (start_hm <= hm <= end_hm):
             return None, 0.0, None
 
-        is_day_bullish = (last_c >= day_open)
+        candle_rng = max(1e-6, last_h - last_l)
+        is_strong_bo = abs(last_c - last_o) >= 0.50 * candle_rng
+        if is_chop_50_21 and not is_strong_bo:
+            return None, 0.0, None
+
+        # Spot Close vs Day Open disabled; trend defined by last 21 candles
+        is_trend_bullish = (trend_21 > 0) if trend_21 is not None else (last_c >= last_o)
+        is_trend_bearish = (trend_21 < 0) if trend_21 is not None else (last_c < last_o)
         above_vwap = (vwap is None) or (last_c > vwap)
         below_vwap = (vwap is None) or (last_c < vwap)
         p_call_ok = (ml_prob_call is None) or (ml_prob_call >= cfg["min_ml_score"])
         p_put_ok = (ml_prob_put is None) or (ml_prob_put >= cfg["min_ml_score"])
         ribbon_put_ok = (last_h >= ema_9 * 0.999) if tested_ribbon_put is None else bool(tested_ribbon_put)
-        candle_rng = max(1e-6, last_h - last_l)
         bull_body_ok = (last_c - last_o) >= 0.35 * candle_rng
         bear_body_ok = (last_o - last_c) >= 0.35 * candle_rng
-        macd_bull_ok = (macd_hist > 0.0) and (macd_hist >= prev_macd_hist)
-        macd_bear_ok = (macd_hist < 0.0) and (macd_hist <= prev_macd_hist)
+        macd_bull_ok = (macd_hist > 0.0)
+        macd_bear_ok = (macd_hist < 0.0)
+        min_ema_spread = max(last_c * 0.00015, 0.20 * atr)
+        ema_bull_spread_ok = (ema_20 - ema_50) >= min_ema_spread
+        ema_bear_spread_ok = (ema_50 - ema_20) >= min_ema_spread
+        adx_trend_ok = (16.0 <= adx_14 <= 24.0)
+        htf_bull_ok = (ema_150 is None) or (ema_150 <= 0.0) or (ema_50 > ema_150)
+        htf_bear_ok = (ema_150 is None) or (ema_150 <= 0.0) or (ema_50 < ema_150)
 
-        # 1. BTC-01 Bull-Trend Continuation (CALL) aligned with VWAP, EMA20>=EMA50 & MACD momentum
+        # 1. BTC-01 Bull-Trend Continuation (CALL) aligned with VWAP, HTF EMA150, ML >= 0.43, ADX 16-24 & ribbon pullback
         is_call_continuation = (
-            is_day_bullish and
+            is_trend_bullish and
+            adx_trend_ok and
+            htf_bull_ok and
+            p_call_ok and
             (ema_9 >= ema_20) and
-            (ema_20 >= ema_50) and
+            ema_bull_spread_ok and
             (last_c > last_o) and
             bull_body_ok and
-            macd_bull_ok and
             above_vwap and
             (ms_trend >= 0) and
-            (48.0 <= rsi_val <= 68.0) and
+            (48.0 <= rsi_val <= 64.0) and
             tested_ribbon
         )
 
         # 2. BOS / CHoCH Bullish Structure Break (CALL) gated by XGBoost ML
         is_ms_call = (is_bos_call or is_choch_call) and above_vwap and (ema_9 >= ema_20) and (ema_20 >= ema_50) and p_call_ok
 
-        # 3. BTR-01 Bear-Trend Continuation (PUT) aligned with VWAP, EMA20<=EMA50 & MACD momentum
+        # 3. BTR-01 Bear-Trend Continuation (PUT) aligned with VWAP, HTF EMA150, ML >= 0.43, ADX 16-24 & ribbon pullback
         is_put_continuation = (
-            (not is_day_bullish) and
+            is_trend_bearish and
+            adx_trend_ok and
+            htf_bear_ok and
+            p_put_ok and
             (ema_9 <= ema_20) and
-            (ema_20 <= ema_50) and
+            ema_bear_spread_ok and
             (last_c < last_o) and
             bear_body_ok and
-            macd_bear_ok and
             below_vwap and
             (ms_trend <= 0) and
-            (32.0 <= rsi_val <= 52.0) and
+            (36.0 <= rsi_val <= 52.0) and
             ribbon_put_ok
         )
 
@@ -763,9 +861,9 @@ class UnifiedAITraderStrategy:
         eff_atr = max(float(atr) if atr and atr > 0.0 else 0.0, max(20.0, last_c * 0.0015))
         if is_reversal:
             return True
-        if direction == "CALL" and dist_to_res < 0.8 * eff_atr:
+        if direction == "CALL" and dist_to_res < 0.4 * eff_atr:
             return False
-        if direction == "PUT" and dist_to_sup < 0.8 * eff_atr:
+        if direction == "PUT" and dist_to_sup < 0.4 * eff_atr:
             return False
         return True
 
@@ -853,6 +951,11 @@ class UnifiedAITraderStrategy:
         ema_50: float,
         sma_20: float,
         tested_ribbon: bool = False,
+        trend_21: Optional[int] = None,
+        is_chop_50_21: bool = False,
+        ema_150: Optional[float] = None,
+        atr: float = 0.0,
+        adx_14: float = 20.0,
     ) -> Tuple[Optional[str], float, Optional[str]]:
         """
         SSOT entry decision gate for BANKNIFTY.
@@ -861,19 +964,27 @@ class UnifiedAITraderStrategy:
           2. BTC-01 Bull-Trend Continuation (CALL)
           3. Bearish Momentum Breakdown (PUT)
         """
-        is_day_bullish = (last_c >= day_open)
-        is_day_bearish = (last_c < day_open)
+        if is_chop_50_21:
+            return None, 0.0, None
+
+        # Spot Close vs Day Open disabled; trend defined by last 21 candles
+        is_trend_bullish = (trend_21 > 0) if trend_21 is not None else (last_c >= last_o)
+        is_trend_bearish = (trend_21 < 0) if trend_21 is not None else (last_c < last_o)
+        min_ema_spread = max(last_c * 0.0003, 0.35 * atr)
+        ema_bull_spread_ok = (ema_20 - ema_50) >= min_ema_spread and (ema_150 is None or ema_50 >= ema_150)
 
         # 1. BRR-01 Bear-Trap Reversal (CALL)
         is_bear_trap = (last_c > last_o) and (rsi_val <= 42.0) and (boll_val <= 0.40) and (macd_hist > prev_macd_hist)
-        if is_day_bearish and is_bear_trap:
+        if is_trend_bearish and is_bear_trap:
             if not (rsi_val <= 38.0 and boll_val <= 0.25):
                 is_bear_trap = False
 
         # 2. BTC-01 Bull-Trend Continuation (CALL)
         is_call_continuation = (
-            is_day_bullish and
+            is_trend_bullish and
+            (adx_14 >= 18.0) and
             (ema_9 >= ema_20) and
+            ema_bull_spread_ok and
             (last_c > last_o) and
             (macd_hist >= prev_macd_hist or last_c > prev_c) and
             (last_c >= ema_20) and
@@ -883,7 +994,7 @@ class UnifiedAITraderStrategy:
 
         # 3. Bearish Momentum Breakdown (PUT)
         is_bull_trap = (last_c < last_o) and (rsi_val >= 50.0) and (boll_val >= 0.60) and (macd_hist < prev_macd_hist)
-        if is_day_bullish and is_bull_trap:
+        if is_trend_bullish and is_bull_trap:
             if not (last_c < ema_50 and ema_9 < ema_20):
                 is_bull_trap = False
 
@@ -1039,6 +1150,7 @@ class UnifiedAITraderStrategy:
                 logger.debug(f"UnifiedAITrader: ML feature extraction error: {e}")
 
         # Evaluate canonical setup gate via SSOT
+        trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
         signal_dir, setup_score, setup_name = self.evaluate_nifty_bar_decision(
             last_c=last_c,
             last_o=last_o,
@@ -1078,6 +1190,8 @@ class UnifiedAITraderStrategy:
             tested_ribbon_put=bool(last_row.get("tested_ribbon_put", False)),
             ema_150=float(last_row["ema150"]) if "ema150" in last_row else None,
             adx_14=float(last_row.get("adx_14", 20.0)),
+            trend_21=trend_21,
+            is_chop_50_21=is_chop_50_21,
         )
 
         if not signal_dir:
@@ -1169,6 +1283,7 @@ class UnifiedAITraderStrategy:
                 except Exception:
                     pass
 
+        trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
         signal_dir, setup_score, setup_name = self.evaluate_banknifty_bar_decision(
             last_c=last_c,
             last_o=last_o,
@@ -1185,6 +1300,8 @@ class UnifiedAITraderStrategy:
             ema_50=float(last_row["ema50"]),
             sma_20=float(last_row["sma20"]),
             tested_ribbon=bool(last_row["tested_ribbon"]),
+            trend_21=trend_21,
+            is_chop_50_21=is_chop_50_21,
         )
 
         if not signal_dir:
@@ -1367,32 +1484,19 @@ class UnifiedAITraderStrategy:
         if p_chop >= chop_thr:
             return None, 0.0, None
 
-        # 2. Structural Price-Action Setup Identification (30-bar sweeps & EMA9/20 momentum)
-        signal_dir: Optional[str] = None
-        if (l_px < l30) and (c_px > o_px) and (c_px > l30):
-            signal_dir = "CALL"
-        elif (h_px > h30) and (c_px < o_px) and (c_px < h30):
-            signal_dir = "PUT"
-        elif (c_px > o_px) and (c_px >= ema_20) and (ema_9 >= ema_20):
-            signal_dir = "CALL"
-        elif (c_px < o_px) and (c_px <= ema_20) and (ema_9 <= ema_20):
-            signal_dir = "PUT"
+        # 1b. Dedicated CRUDE Macro + Trend/Momentum Aligned Signal
+        if p_bull >= ml_thr and p_bull > p_bear and (c_px > o_px) and (ema_9 >= ema_20) and (rsi_val >= cfg["rsi_bull_min"]) and (macd_hist_val >= 0.0):
+            return "CALL", float(p_bull), f"MCX CRUDE Macro+Trend CALL ({int(p_bull * 100)}%)"
+        if p_bear >= ml_thr and p_bear > p_bull and (c_px < o_px) and (ema_9 <= ema_20) and (rsi_val <= cfg["rsi_bear_max"]) and (macd_hist_val <= 0.0):
+            return "PUT", float(p_bear), f"MCX CRUDE Macro+Trend PUT ({int(p_bear * 100)}%)"
 
-        if not signal_dir:
-            return None, 0.0, None
+        # 2. Structural Price-Action Sweep Setup (30-bar sweep reversal)
+        if (l_px < l30) and (c_px > o_px) and (c_px > l30) and (p_bull >= ml_thr) and (rsi_val >= cfg["rsi_bull_min"]):
+            return "CALL", float(p_bull), f"MCX CRUDE Sweep CALL ({int(p_bull * 100)}%)"
+        if (h_px > h30) and (c_px < o_px) and (c_px < h30) and (p_bear >= ml_thr) and (rsi_val <= cfg["rsi_bear_max"]):
+            return "PUT", float(p_bear), f"MCX CRUDE Sweep PUT ({int(p_bear * 100)}%)"
 
-        # 3. ML Confidence Hurdle & Technical Momentum Alignment (+/-0.15 MACD deadband)
-        if signal_dir == "CALL":
-            if p_bull < ml_thr or rsi_val < cfg["rsi_bull_min"] or macd_hist_val < macd_thr:
-                return None, 0.0, None
-            ml_score = float(p_bull)
-        else:
-            if p_bear < ml_thr or rsi_val > cfg["rsi_bear_max"] or macd_hist_val > -macd_thr:
-                return None, 0.0, None
-            ml_score = float(p_bear)
-
-        setup_name = f"MCX CRUDE 1H-Trend Dual XGBoost ({int(ml_score * 100)}%)"
-        return signal_dir, ml_score, setup_name
+        return None, 0.0, None
 
     @staticmethod
     def build_entry_plan(
@@ -1407,7 +1511,7 @@ class UnifiedAITraderStrategy:
         broker_adapter: Optional[Any] = None,
         use_live_bus: bool = False,
         require_real_data: bool = False,
-        enable_smart_strike: bool = True,
+        enable_smart_strike: bool = False,
         allow_basket: bool = False,
         bars: Optional[Union[List[Dict[str, Any]], pd.DataFrame]] = None,
         expected_spot_move_pts: Optional[float] = None,
@@ -1416,13 +1520,21 @@ class UnifiedAITraderStrategy:
     ) -> Dict[str, Any]:
         """Unified SSOT entry-plan entrypoint backed by BaseEntryPlanner inheritance."""
         from trading_engine.quant_core.strategies.entry_planner import EntryPlanContext, get_entry_planner
+        from trading_engine.core.sync_switches import load_sync_switches
+
+        _max_sym_pct = float(load_sync_switches().get("r07_max_capital_pct_per_symbol", 50.0) or 0.0)
+        eff_avail = float(available_capital)
+        # cap_XXpct sizing modes (cap_50pct / cap_85pct / cap_95pct / cap_100pct) manage their own equity target
+        from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
+        if parse_cap_pct_sizing_mode(sizing_mode) is None and 0.0 < _max_sym_pct < 100.0 and float(capital) > 0:
+            eff_avail = min(eff_avail, float(capital) * (_max_sym_pct / 100.0))
 
         ctx = EntryPlanContext(
             spot_price=spot_price,
             direction=direction,
             now=now,
             capital=capital,
-            available_capital=available_capital,
+            available_capital=eff_avail,
             risk_pct=risk_pct,
             sizing_mode=sizing_mode,
             broker_adapter=broker_adapter,
@@ -1449,11 +1561,12 @@ class UnifiedAITraderStrategy:
         broker_adapter: Optional[Any] = None,
         use_live_bus: bool = False,
         require_real_data: bool = False,
-        enable_smart_strike: bool = True,
+        enable_smart_strike: bool = False,
         allow_basket: bool = False,
         bars: Optional[Union[List[Dict[str, Any]], pd.DataFrame]] = None,
         expected_spot_move_pts: Optional[float] = None,
         expected_sl_spot_pts: Optional[float] = None,
+        pos_overrides: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Constructs canonical NIFTY option contract via NiftyEntryPlanner (SSOT)."""
         return UnifiedAITraderStrategy.build_entry_plan(
@@ -1473,6 +1586,7 @@ class UnifiedAITraderStrategy:
             bars=bars,
             expected_spot_move_pts=expected_spot_move_pts,
             expected_sl_spot_pts=expected_sl_spot_pts,
+            pos_overrides=pos_overrides,
         )
 
     @staticmethod
@@ -2316,6 +2430,7 @@ class UnifiedAITraderStrategy:
         tgt_pts: Optional[float] = None,
         candle_close_px: Optional[float] = None,
         candle_hl: Optional[float] = None,
+        enable_stage1_be: bool = False,
     ) -> Tuple[float, float, int, bool]:
         """
         Update TSL ONLY when a 1-minute option candle closes (never mid-candle on a raw tick).
@@ -2351,6 +2466,7 @@ class UnifiedAITraderStrategy:
                 trail_lock_pts=trail_lock_pts,
                 vol_pts=vol_pts,
                 tgt_pts=tgt_pts,
+                enable_stage1_be=enable_stage1_be,
             )
 
         # Explicit closed-candle mode (used by _replay_on_option_candles)
@@ -2388,6 +2504,7 @@ class UnifiedAITraderStrategy:
         trail_lock_pts: float = 4.0,
         vol_pts: float = 0.0,
         tgt_pts: Optional[float] = None,
+        enable_stage1_be: bool = False,
     ) -> Tuple[float, float, int, bool]:
         """
         Shared 3-stage option trailing stop ladder used by Paper, Live, and OptionTickReplayer:
@@ -2411,8 +2528,12 @@ class UnifiedAITraderStrategy:
             peak_trail_dist = max(1.5, round(entry_px * 0.12, 2))
             stage3_thresh = p2_thresh + 3.0
         else:
-            be_thresh = min(10.0, max(6.0, trail_trig_pts * 0.65))
-            be_lock = min(2.0, max(1.0, trail_lock_pts * 0.5))
+            if enable_stage1_be:
+                be_thresh = min(10.0, max(6.0, trail_trig_pts * 0.65))
+                be_lock = min(2.0, max(1.0, trail_lock_pts * 0.5))
+            else:
+                be_thresh = float(trail_trig_pts)
+                be_lock = float(trail_lock_pts)
             p2_thresh = float(trail_trig_pts)
             p2_lock = float(trail_lock_pts)
             peak_trail_dist = max(4.0, round(trail_trig_pts * 0.5, 2))
@@ -2452,6 +2573,17 @@ class UnifiedAITraderStrategy:
         Returns (exit_reason, exit_price, trail_newly_activated).
         """
         entry_px = float(pos.get("option_premium") or pos["entry_price"])
+        _strat_lbl = str(pos.get("strategy") or pos.get("strategy_name") or "")
+        if _strat_lbl.startswith("NMS_SUPERTREND"):
+            cur_sl = float(pos["sl"])
+            pos["peak_price"] = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+            if float(opt_ltp) <= cur_sl:
+                return "NMS_SL_15%", round(cur_sl, 2), False
+            return None, float(opt_ltp), False
+        if _strat_lbl.startswith("MULTI_EDGE_SNIPER_V2"):
+            pos["peak_price"] = max(float(pos.get("peak_price", entry_px)), float(opt_ltp))
+            return None, float(opt_ltp), False
+
         prev_stage = int(pos.get("trailing_stage", 0))
         cur_sl = float(pos["sl"])
         cur_peak = float(pos.get("peak_price", entry_px))
@@ -2667,6 +2799,8 @@ class UnifiedAITraderStrategy:
         ema_50: Optional[float] = None,
         ema_150: Optional[float] = None,
         adx_14: float = 20.0,
+        trend_21: Optional[int] = None,
+        is_chop_50_21: bool = False,
     ) -> Tuple[Optional[str], float, Optional[str]]:
         """
         Single canonical entry decision gate for BSE SENSEX.
@@ -2679,15 +2813,27 @@ class UnifiedAITraderStrategy:
         if not (cfg["entry_start_hhmm"] <= t <= cfg["entry_cutoff_hhmm"]):
             return None, 0.0, None
 
-        if p_chop >= cfg["max_chop_prob"]:
+        candle_rng = max(1e-6, h_px - l_px)
+        is_strong_bo = abs(c_px - o_px) >= 0.50 * candle_rng
+        if p_chop >= cfg["max_chop_prob"] or (is_chop_50_21 and not is_strong_bo):
             return None, 0.0, None
 
-        is_day_bullish = (c_px >= day_open) if day_open > 0 else (c_px > o_px)
-        is_day_bearish = (c_px < day_open) if day_open > 0 else (c_px < o_px)
+        # Spot Close vs Day Open disabled; trend defined by last 21 candles
+        is_trend_bullish = (trend_21 > 0) if trend_21 is not None else (c_px > o_px)
+        is_trend_bearish = (trend_21 < 0) if trend_21 is not None else (c_px < o_px)
+        min_ema_spread = max(c_px * 0.00015, 0.20 * atr)
+        ema_bull_spread_ok = (ema_50 is None or (ema_20 - ema_50) >= min_ema_spread)
 
         signal_dir = None
         ml_score = 0.0
         setup_name = None
+        dom_b = p_bull / max(1e-6, p_bull + p_bear)
+        dom_p = p_bear / max(1e-6, p_bull + p_bear)
+        candle_rng = max(1e-6, h_px - l_px)
+        bull_body_ok = (c_px - o_px) >= 0.30 * candle_rng
+        bear_body_ok = (o_px - c_px) >= 0.30 * candle_rng
+        strong_downtrend = is_trend_bearish and (adx_14 >= 25.0) and (ema_9 < ema_20) and (ema_50 is None or ema_20 < ema_50)
+        strong_uptrend = is_trend_bullish and (adx_14 >= 25.0) and (ema_9 > ema_20) and (ema_50 is None or ema_20 > ema_50)
 
         # 1. Macro Model Bullish Signal (CALL)
         if (t1h >= 0) and (p_bull >= ml_thr) and (ema_9 >= ema_20) and (c_px >= ema_20) and (rsi_val >= cfg["rsi_bull_min"]):
@@ -2696,10 +2842,16 @@ class UnifiedAITraderStrategy:
             setup_name = f"BSE SENSEX Macro Model CALL ({int(ml_score * 100)}%)"
 
         # 2. BTC-01 Bull-Trend Continuation (CALL)
-        elif is_day_bullish and (ema_9 >= ema_20) and (c_px > o_px) and (c_px >= ema_20) and (48.0 <= rsi_val <= 68.0) and (p_chop < 0.48):
+        elif is_trend_bullish and (16.0 <= adx_14 <= 32.0) and (ema_9 >= ema_20) and ema_bull_spread_ok and (c_px > o_px) and bull_body_ok and (c_px >= ema_20) and (48.0 <= rsi_val <= 65.0):
             signal_dir = "CALL"
             ml_score = max(0.735, float(p_bull))
             setup_name = "BTC-01 Bull-Trend (CALL)"
+
+        # 2b. BTR-01 Bear-Trend Continuation (PUT)
+        elif is_trend_bearish and (16.0 <= adx_14 <= 32.0) and (ema_9 <= ema_20) and (ema_50 is None or (ema_50 - ema_20) >= min_ema_spread) and (c_px < o_px) and bear_body_ok and (c_px <= ema_20) and (35.0 <= rsi_val <= 52.0):
+            signal_dir = "PUT"
+            ml_score = max(0.735, float(p_bear))
+            setup_name = "BTR-01 Bear-Trend (PUT)"
 
         # 3. BOS / CHoCH Bullish Structure Break (CALL)
         elif (is_bos_call or is_choch_call) and (vwap is None or c_px > vwap) and (ema_9 >= ema_20) and (p_bull >= ml_thr):
@@ -2708,11 +2860,12 @@ class UnifiedAITraderStrategy:
             setup_name = "CHoCH Reversal (CALL)" if is_choch_call else "BOS Breakout (CALL)"
 
         # 4. BRR-01 Bear-Trap Reversal (CALL)
-        elif (c_px > o_px) and (rsi_val <= 42.0) and (boll_val <= 0.40) and (macd_hist >= prev_macd_hist):
-            if not (is_day_bearish and not (rsi_val <= 38.0 and boll_val <= 0.25)):
-                signal_dir = "CALL"
-                ml_score = max(0.745, float(p_bull))
-                setup_name = "BRR-01 Bear-Trap (CALL)"
+        elif (c_px > o_px) and bull_body_ok and (p_chop < 0.70) and (dom_b >= ml_thr) and (rsi_val <= 42.0) and (boll_val <= 0.40) and (macd_hist >= prev_macd_hist):
+            if not (strong_downtrend and not (is_choch_call or is_bos_call)):
+                if not (is_trend_bearish and not (rsi_val <= 38.0 and boll_val <= 0.25)):
+                    signal_dir = "CALL"
+                    ml_score = max(0.745, float(p_bull))
+                    setup_name = "BRR-01 Bear-Trap (CALL)"
 
         # 4. Macro Model Bearish Signal (PUT)
         elif (t1h <= 0) and (p_bear >= ml_thr) and (ema_9 <= ema_20) and (c_px <= ema_20) and (rsi_val <= cfg["rsi_bear_max"]):
@@ -2721,11 +2874,12 @@ class UnifiedAITraderStrategy:
             setup_name = f"BSE SENSEX Macro Model PUT ({int(ml_score * 100)}%)"
 
         # 5. Bearish Momentum Breakdown (PUT)
-        elif (c_px < o_px) and (rsi_val >= 50.0) and (boll_val >= 0.60) and (macd_hist < prev_macd_hist):
-            if not (is_day_bullish and not (c_px < ema_20 and ema_9 < ema_20)):
-                signal_dir = "PUT"
-                ml_score = max(0.715, float(p_bear))
-                setup_name = "Bearish Momentum (PUT)"
+        elif (c_px < o_px) and bear_body_ok and (p_chop < 0.70) and (dom_p >= ml_thr) and (rsi_val >= 50.0) and (boll_val >= 0.60) and (macd_hist < prev_macd_hist):
+            if not (strong_uptrend and not (is_choch_put or is_bos_put)):
+                if not (is_trend_bullish and not (c_px < ema_20 and ema_9 < ema_20)):
+                    signal_dir = "PUT"
+                    ml_score = max(0.715, float(p_bear))
+                    setup_name = "Bearish Momentum (PUT)"
 
         # 6. BOS / CHoCH Bearish Structure Break (PUT)
         elif (is_bos_put or is_choch_put) and (vwap is None or c_px < vwap) and (ema_9 <= ema_20) and (p_bear >= ml_thr):
@@ -2819,6 +2973,7 @@ class UnifiedAITraderStrategy:
         else:
             sx_struct = {}
 
+        trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
         signal_dir, ml_score, setup_name = self.evaluate_sensex_bar_decision(
             o_px=o_px,
             h_px=h_px,
@@ -2858,6 +3013,8 @@ class UnifiedAITraderStrategy:
             ema_50=float(last_row["ema50"]) if "ema50" in last_row else None,
             ema_150=float(last_row["ema150"]) if "ema150" in last_row else None,
             adx_14=float(last_row.get("adx_14", 20.0)),
+            trend_21=trend_21,
+            is_chop_50_21=is_chop_50_21,
         )
 
         if not signal_dir:
@@ -3391,6 +3548,7 @@ class UnifiedAITraderStrategy:
                 p_m_hist = float(prev_row.get("macd_hist", 0.0))
                 prev_c = float(prev_row.get("close", o_px))
 
+                trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
                 sig_dir, full_ml_score, full_setup = self.evaluate_sensex_bar_decision(
                     o_px=o_px,
                     h_px=h_px,
@@ -3412,6 +3570,8 @@ class UnifiedAITraderStrategy:
                     macd_hist=m_hist,
                     prev_macd_hist=p_m_hist,
                     boll_val=boll_val,
+                    trend_21=trend_21,
+                    is_chop_50_21=is_chop_50_21,
                 )
 
                 if sig_dir and full_setup:
@@ -3421,7 +3581,12 @@ class UnifiedAITraderStrategy:
                     is_armed_signal = True
                     target_dir = sig_dir
                 else:
-                    if p_chop >= cfg.get("max_chop_prob", 0.38):
+                    if is_chop_50_21:
+                        bias = "Chop"
+                        bias_score = max(p_chop, 0.50)
+                        direction = "CHOP/SCANNING"
+                        target_dir = "CALL" if trend_21 >= 0 else "PUT"
+                    elif p_chop >= cfg.get("max_chop_prob", 0.38):
                         bias = "Chop"
                         bias_score = p_chop
                         direction = "CHOP/SCANNING"
@@ -3621,7 +3786,8 @@ class UnifiedAITraderStrategy:
                         except Exception:
                             pass
 
-                is_day_bullish = (last_c >= day_open)
+                trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
+                is_trend_bullish = (trend_21 >= 0)
 
                 if sig:
                     direction = sig.direction
@@ -3629,11 +3795,18 @@ class UnifiedAITraderStrategy:
                     setup = sig.strategy_name
                     is_armed_signal = True
                     target_dir = sig.direction
+                elif is_chop_50_21:
+                    bias = "Chop"
+                    direction = "CHOP/SCANNING"
+                    target_dir = "CALL" if is_trend_bullish else "PUT"
+                    score = max(p_bull if is_trend_bullish else p_bear, 0.50)
+                    setup = "50/21 Chop Filter (Sideways) - Avoid Trade"
+                    is_armed_signal = False
                 else:
-                    bias = "Bullish" if is_day_bullish else "Bearish"
-                    direction = "CALL/SCANNING" if is_day_bullish else "PUT/SCANNING"
-                    target_dir = "CALL" if is_day_bullish else "PUT"
-                    model_prob = p_bull if is_day_bullish else p_bear
+                    bias = "Bullish" if is_trend_bullish else "Bearish"
+                    direction = "CALL/SCANNING" if is_trend_bullish else "PUT/SCANNING"
+                    target_dir = "CALL" if is_trend_bullish else "PUT"
+                    model_prob = p_bull if is_trend_bullish else p_bear
                     score = max(model_prob, 0.50)
                     setup = f"Macro Bias: {bias} ({int(round(score * 100))}%) - Awaiting Setup"
                     is_armed_signal = False
@@ -3657,7 +3830,7 @@ class UnifiedAITraderStrategy:
                     "target": "Close > Open" if target_dir == "CALL" else "Close <= Open"
                 }
 
-                c3_pass = bool(sig is not None or (((last_c >= day_open and last_c >= ema_20 and ema_9 >= ema_20) or (last_c >= ema_20 or float(last_row["low"]) < rolling_low_10)) if target_dir == "CALL" else (last_c < sma_20 or last_c < ema_50 or last_c < rolling_low_5 or ema_9 < ema_20)))
+                c3_pass = bool(sig is not None or ((not is_chop_50_21) and ((((trend_21 >= 0) and last_c >= ema_20 and ema_9 >= ema_20) or (last_c >= ema_20 or float(last_row["low"]) < rolling_low_10)) if target_dir == "CALL" else (last_c < sma_20 or last_c < ema_50 or last_c < rolling_low_5 or ema_9 < ema_20))))
                 c3 = {
                     "name": "Trend & Moving Average",
                     "desc": "EMA 20 bounce / pullback trap or SMA 20 breakdown",
@@ -3800,7 +3973,8 @@ class UnifiedAITraderStrategy:
                         except Exception:
                             pass
 
-                is_day_bullish = (last_c >= day_open)
+                trend_21, _, is_chop_50_21 = self.compute_candle_trend_and_chop(ind_df["close"])
+                is_trend_bullish = (trend_21 >= 0)
 
                 if sig and sig.ml_score >= min_ml:
                     direction = sig.direction
@@ -3814,10 +3988,17 @@ class UnifiedAITraderStrategy:
                     setup = f"{sig.strategy_name} - Awaiting Setup"
                     is_armed_signal = False
                     target_dir = sig.direction
+                elif is_chop_50_21:
+                    bias = "Chop"
+                    direction = "CHOP/SCANNING"
+                    target_dir = "CALL" if is_trend_bullish else "PUT"
+                    score = 0.50
+                    setup = "50/21 Chop Filter (Sideways) - Avoid Trade"
+                    is_armed_signal = False
                 else:
-                    bias = "Bullish" if is_day_bullish else "Bearish"
-                    direction = "CALL/SCANNING" if is_day_bullish else "PUT/SCANNING"
-                    target_dir = "CALL" if is_day_bullish else "PUT"
+                    bias = "Bullish" if is_trend_bullish else "Bearish"
+                    direction = "CALL/SCANNING" if is_trend_bullish else "PUT/SCANNING"
+                    target_dir = "CALL" if is_trend_bullish else "PUT"
                     score = 0.50
                     setup = f"Macro Bias: {bias} (50%) - Awaiting Setup"
                     is_armed_signal = False
@@ -3840,7 +4021,7 @@ class UnifiedAITraderStrategy:
                     "target": "Close > Open" if target_dir == "CALL" else "Close <= Open"
                 }
 
-                c3_pass = bool(sig is not None or (((last_c >= day_open and last_c >= ema_20 and ema_9 >= ema_20) or (last_c >= ema_20 or float(last_row["low"]) < rolling_low_10)) if target_dir == "CALL" else (last_c < sma_20 or last_c < ema_50 or last_c < rolling_low_5 or ema_9 < ema_20)))
+                c3_pass = bool(sig is not None or ((not is_chop_50_21) and ((((trend_21 >= 0) and last_c >= ema_20 and ema_9 >= ema_20) or (last_c >= ema_20 or float(last_row["low"]) < rolling_low_10)) if target_dir == "CALL" else (last_c < sma_20 or last_c < ema_50 or last_c < rolling_low_5 or ema_9 < ema_20))))
                 c3 = {
                     "name": "Trend & Moving Average",
                     "desc": "EMA 20 bounce / pullback trap or SMA 20 breakdown",

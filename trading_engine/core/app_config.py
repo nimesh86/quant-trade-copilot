@@ -33,6 +33,9 @@ class LiveConfig:
     freeze_lots: int = 27
     slice_delay_ms: int = 250
     auto_square_off_time: str = "15:15"
+    passive_limit_entry: bool = False
+    passive_limit_timeout_sec: float = 3.0
+    passive_limit_max_depth_age_sec: float = 2.0
 
 
 @dataclass

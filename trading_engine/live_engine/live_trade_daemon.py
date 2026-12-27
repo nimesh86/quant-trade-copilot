@@ -17,6 +17,7 @@ Features:
 import os
 import sys
 import json
+import time
 import logging
 import threading
 from datetime import datetime, date, timedelta, time as dt_time, timezone
@@ -95,6 +96,9 @@ class LiveTradeDaemon:
         self.api_calls_date: str = datetime.now().strftime("%Y-%m-%d")
         self.api_quota_limit: int = 5000
 
+        # In-memory Best-5 market depth cache keyed by canonical contract symbol (for optional passive limit entry)
+        self._latest_depth_by_symbol: Dict[str, Dict[str, Any]] = {}
+
         # Multi-Broker Adapters initialization (Kite & Breeze)
         try:
             from trading_engine.adapters.breeze_adapter import default_breeze_adapter
@@ -139,15 +143,16 @@ class LiveTradeDaemon:
 
         # Per-Segment Trading Toggles & Independent Configurations
         self.equity_trading_enabled: bool = True
+        self.enabled_indices: List[str] = ["NIFTY", "SENSEX"]
         self.commodity_trading_enabled: bool = True
         self.gold_trading_enabled: bool = False
 
-        self.equity_strategy: str = "dual_xgboost_macro"
+        self.equity_strategy: str = "optvix_lt65_35"
         self.commodity_strategy: str = "dual_xgboost_macro"
         self.gold_strategy: str = "dual_xgboost_macro"
 
-        self.equity_blocked_time_slots = [["09:15", "10:05"]]
-        self.commodity_blocked_time_slots = [["09:15", "10:05"]]
+        self.equity_blocked_time_slots: List[List[str]] = []
+        self.commodity_blocked_time_slots: List[List[str]] = []
         self.gold_blocked_time_slots: List[List[str]] = []
 
         # Dynamic Index Risk & Trade Sizing Rules (Profitable = ∞ | 2-Loss = Pause | 3-Loss = Stop)
@@ -170,7 +175,7 @@ class LiveTradeDaemon:
         self.index_pause_reset_at: Optional[str] = None
         self.commodity_pause_reset_at: Optional[str] = None
         self.gold_pause_reset_at: Optional[str] = None
-        self.blocked_time_slots = [["09:15", "10:05"]]
+        self.blocked_time_slots: List[List[str]] = []
         self.risk_pct = 0.07  # 7% compounding risk per trade
         from trading_engine.core.sync_switches import load_sync_switches
         from trading_engine.core.trading_rules import DEFAULT_SL_PCT, DEFAULT_TGT_PCT
@@ -669,7 +674,9 @@ class LiveTradeDaemon:
 
         if self.execution_mode == "LIVE":
             order_res = self._place_real_broker_order("BUY", trade_obj)
-            if order_res.get("status") != "success":
+            _filled_q = int(order_res.get("filled_units") or 0)
+            _is_part = bool(order_res.get("partial_fill"))
+            if order_res.get("status") != "success" and _filled_q <= 0:
                 # Rollback blocked capital
                 if seg_key in ("index", "equity", "sensex"):
                     self.equity_blocked_capital = round(max(0.0, self.equity_blocked_capital - req_margin), 2)
@@ -681,8 +688,7 @@ class LiveTradeDaemon:
                     self.gold_blocked_capital = round(max(0.0, self.gold_blocked_capital - req_margin), 2)
                     self.gold_available_capital = round(self.gold_capital - self.gold_blocked_capital, 2)
                 raise ValueError(f"Broker rejected live order: {order_res.get('message')}")
-            trade_obj["broker_status"] = "FILLED"
-            trade_obj["broker_order_id"] = order_res.get("order_id")
+            self._apply_buy_fill_to_trade(trade_obj, order_res, lot_size=int(trade_obj.get("lot_size") or 65), is_partial=_is_part)
         else:
             trade_obj["broker_status"] = "MOCKED_FILLED"
 
@@ -815,6 +821,9 @@ class LiveTradeDaemon:
                     self.gold_available_capital = float(data.get("gold_available_capital", self.gold_capital - self.gold_blocked_capital))
 
                     self.equity_trading_enabled = bool(data.get("equity_trading_enabled", True))
+                    if "enabled_indices" in data:
+                        from trading_engine.core.trading_rules import normalize_enabled_indices
+                        self.enabled_indices = normalize_enabled_indices(data.get("enabled_indices"))
                     self.commodity_trading_enabled = bool(data.get("commodity_trading_enabled", True))
                     self.gold_trading_enabled = bool(data.get("gold_trading_enabled", False))
                     self.equity_strategy = str(data.get("equity_strategy", self.strategy))
@@ -1156,6 +1165,7 @@ class LiveTradeDaemon:
                 "gold_blocked_capital": round(self.gold_blocked_capital, 2),
                 "gold_available_capital": round(self.gold_available_capital, 2),
                 "equity_trading_enabled": self.equity_trading_enabled,
+                "enabled_indices": list(getattr(self, "enabled_indices", ["NIFTY", "SENSEX"])),
                 "commodity_trading_enabled": self.commodity_trading_enabled,
                 "gold_trading_enabled": self.gold_trading_enabled,
                 "equity_strategy": self.equity_strategy,
@@ -1303,29 +1313,9 @@ class LiveTradeDaemon:
             self._accumulate_minute_bar(canon, ltp, int(tick.get("volume", 0) or 0), now)
 
     def _update_strength_meter(self, tick: Dict[str, Any], ltp: float):
-        buy_qty = float(tick.get("buy_qty") or tick.get("bid_qty") or 0)
-        sell_qty = float(tick.get("sell_qty") or tick.get("ask_qty") or 0)
-
-        depth = tick.get("depth")
-        if isinstance(depth, dict):
-            bids = depth.get("buy") or depth.get("bids") or []
-            asks = depth.get("sell") or depth.get("asks") or []
-            if bids and asks:
-                buy_qty = sum(float(b.get("quantity", 0)) for b in bids)
-                sell_qty = sum(float(a.get("quantity", 0)) for a in asks)
-
-        if buy_qty > 0 and sell_qty > 0:
-            total = buy_qty + sell_qty
-            ratio = (buy_qty / total) * 100.0
-            self.buyer_strength = round(0.85 * self.buyer_strength + 0.15 * ratio, 1)
-            self.seller_strength = round(100.0 - self.buyer_strength, 1)
-        else:
-            delta = ltp - self.prev_tick_price
-            shift = 1.5 if delta > 0 else (-1.5 if delta < 0 else 0)
-            self.buyer_strength = round(max(15.0, min(85.0, self.buyer_strength + shift)), 1)
-            self.seller_strength = round(100.0 - self.buyer_strength, 1)
-
-        self.prev_tick_price = ltp
+        """Delegates to SSOT update_strength_meter in trading_rules.py."""
+        from trading_engine.core.trading_rules import update_strength_meter
+        update_strength_meter(self, tick, ltp)
 
     def _evaluate_active_position_tick(self, symbol: str, ltp: float, now: datetime):
         if not hasattr(self, "active_trades") or not self.active_trades:
@@ -1338,6 +1328,13 @@ class LiveTradeDaemon:
 
             contract_sym = pos.get("contract", "")
             pos_sym = pos.get("symbol", "")
+
+            # Opt+VIX Scale-Free SSOT Position Evaluation (Fixed spot barriers, Trailing SL DISABLED)
+            if pos.get("trailing_sl_disabled") or str(pos.get("strategy", "")).startswith("Opt+VIX"):
+                from trading_engine.quant_core.strategies.optvix_sf_core import handle_optvix_sf_position_tick
+                handle_optvix_sf_position_tick(self, pos, symbol, ltp, now)
+                continue
+
             is_gold = self._is_gold_trade(pos)
             is_comm = self._is_commodity_trade(pos)
 
@@ -1748,76 +1745,29 @@ class LiveTradeDaemon:
                         logger.error(f"Error sending trap warning to Telegram: {e}")
 
     def _accumulate_minute_bar(self, symbol: str, ltp: float, volume: int, now: datetime):
-        """Rolls incoming ticks into 1-minute OHLCV candles with strict thread-safe bar-close gating."""
-        minute_key = now.strftime("%Y-%m-%d %H:%M:00")
-        closed_bar = None
+        """Delegates to SSOT accumulate_minute_bar in trading_rules.py."""
+        from trading_engine.core.trading_rules import accumulate_minute_bar
+        accumulate_minute_bar(self, symbol, ltp, volume, now)
 
-        with self._bar_lock:
-            if not hasattr(self, "_last_cum_volume"):
-                self._last_cum_volume = {}
-            current_bar = self.forming_bars.get(symbol)
-            if not current_bar:
-                self.forming_bars[symbol] = {
-                    "timestamp": minute_key,
-                    "open": ltp, "high": ltp, "low": ltp, "close": ltp,
-                    "volume": volume, "symbol": symbol
-                }
-            elif current_bar["timestamp"] != minute_key:
-                closed_bar = current_bar.copy()
-                from trading_engine.core.trading_rules import compute_delta_bar_volume
-                prev_cum = self._last_cum_volume.get(symbol)
-                same_sess = str(closed_bar["timestamp"])[:10] == minute_key[:10]
-                delta_v, new_cum = compute_delta_bar_volume(closed_bar.get("volume", 0), prev_cum, same_session=same_sess)
-                closed_bar["volume"] = delta_v
-                self._last_cum_volume[symbol] = new_cum
-                self.forming_bars[symbol] = {
-                    "timestamp": minute_key,
-                    "open": ltp, "high": ltp, "low": ltp, "close": ltp,
-                    "volume": volume, "symbol": symbol
-                }
-            else:
-                current_bar["high"] = max(current_bar["high"], ltp)
-                current_bar["low"] = min(current_bar["low"], ltp)
-                current_bar["close"] = ltp
-                current_bar["volume"] = max(current_bar["volume"], volume)
+    def bootstrap_indices_quotes(self):
+        """Delegates to single-source-of-truth quote bootstrap shared with PaperTradeDaemon."""
+        try:
+            from trading_engine.core.trading_rules import sync_shared_indices_quotes
+            sync_shared_indices_quotes([self.indices])
+        except Exception as e:
+            logger.error(f"LiveTradeDaemon: bootstrap_indices_quotes error: {e}")
 
-        if closed_bar is not None:
-            self._on_minute_candle_close(symbol, closed_bar, now)
+    def get_execution_gate_status(self, symbol: str) -> Dict[str, Any]:
+        """Single-source-of-truth execution gate check (shared identically with PaperTradeDaemon)."""
+        from trading_engine.core.trading_rules import evaluate_execution_gate_status
+        return evaluate_execution_gate_status(self, symbol)
 
     def _update_symbol_ml_score(self, symbol: str):
-        """Calculates and updates real-time ML score metrics in self.indices for the symbol."""
-        if not hasattr(self, "indices"):
-            return
-        canon = "NIFTY" if symbol in ("NIFTY", "NIFTY 50", "NIFTY-I") else ("SENSEX" if symbol in ("SENSEX", "BSESEN") else ("CRUDEOIL" if symbol in ("CRUDEOIL", "CRUDE") else ("GOLD" if symbol in ("GOLD", "GOLDM") else symbol)))
-        if canon not in ("NIFTY", "SENSEX", "CRUDEOIL", "GOLD", "NATURALGAS", "BANKNIFTY"):
-            return
+        """Delegates to SSOT update_symbol_ml_score in trading_rules.py."""
+        from trading_engine.core.trading_rules import update_symbol_ml_score
+        update_symbol_ml_score(self, symbol)
 
-        bars = self.bar_history.get(canon) or self.bar_history.get(symbol) or []
-        fut_bars = self.bar_history.get("NIFTY-I") if canon == "NIFTY" else None
-        if hasattr(self.strategy_evaluator, "evaluate_ml_diagnostics"):
-            try:
-                diag = self.strategy_evaluator.evaluate_ml_diagnostics(canon, bars, fut_bars=fut_bars)
-                targets = [canon]
-                if canon == "NIFTY" and "NIFTY-I" in self.indices:
-                    targets.append("NIFTY-I")
-                for tgt in targets:
-                    if tgt in self.indices:
-                        self.indices[tgt]["ml_score"] = diag.get("score")
-                        self.indices[tgt]["ml_pct"] = diag.get("prob_pct")
-                        self.indices[tgt]["ml_direction"] = diag.get("direction")
-                        self.indices[tgt]["ml_setup"] = diag.get("setup")
-                        self.indices[tgt]["ml_threshold"] = diag.get("threshold_pct")
-                        self.indices[tgt]["is_armed_signal"] = diag.get("is_armed_signal", False)
-                        self.indices[tgt]["ml_p_bull"] = diag.get("p_bull")
-                        self.indices[tgt]["ml_p_bear"] = diag.get("p_bear")
-                        self.indices[tgt]["ml_p_chop"] = diag.get("p_chop")
-                        self.indices[tgt]["checklist"] = diag.get("checklist", [])
-                        self.indices[tgt]["checklist_satisfied"] = diag.get("checklist_satisfied", 0)
-                        self.indices[tgt]["checklist_total"] = diag.get("checklist_total", 7)
-            except Exception as e:
-                logger.debug(f"LiveTradeDaemon: ML score update error for {symbol}: {e}")
-
-    def _on_minute_candle_close(self, symbol: str, bar: Dict[str, Any], now: datetime):
+    def _on_minute_candle_close(self, symbol: str, bar: Dict[str, Any], now: datetime, gap_bars: Optional[List[Dict[str, Any]]] = None):
         with self._bar_lock:
             if symbol not in self.bar_history:
                 self.bar_history[symbol] = []
@@ -1828,6 +1778,10 @@ class LiveTradeDaemon:
                 _prev_cl = float(self.bar_history[symbol][-1]["close"]) if self.bar_history[symbol] else None
                 bar, _ = sanitize_nifty_bar(bar, prev_close=_prev_cl)
             self.bar_history[symbol].append(bar)
+            if gap_bars:
+                for fb in gap_bars:
+                    if not self.bar_history[symbol] or self.bar_history[symbol][-1].get("timestamp") != fb.get("timestamp"):
+                        self.bar_history[symbol].append(fb)
             from trading_engine.core.trading_rules import get_warmup_bar_limits
             _, _max_hist = get_warmup_bar_limits(symbol)
             while len(self.bar_history[symbol]) > _max_hist:
@@ -1907,7 +1861,7 @@ class LiveTradeDaemon:
 
         # ── Branch C: BSE Equity Evaluation (SENSEX) ─────────────────────
         if symbol in ("SENSEX", "BSESEN"):
-            if self.index_live_mode == "Disabled" or not getattr(self, "equity_trading_enabled", True):
+            if self.index_live_mode == "Disabled" or not getattr(self, "equity_trading_enabled", True) or "SENSEX" not in getattr(self, "enabled_indices", ["NIFTY", "SENSEX"]):
                 return
             if not self.is_market_open("BSE Cash"):
                 return
@@ -2026,8 +1980,10 @@ class LiveTradeDaemon:
 
         _nifty_exit_dt = getattr(self, "last_nifty_exit_time", None)
         if _nifty_exit_dt:
+            from trading_engine.core.trading_rules import get_symbol_cooldown_seconds
+            cooldown_m = get_symbol_cooldown_seconds(self, "NIFTY") / 60.0
             mins_since = (now - _nifty_exit_dt).total_seconds() / 60.0
-            if mins_since < 15.0:
+            if mins_since < cooldown_m:
                 return
 
         # Dynamic Index Trade Gating (Profit: unlimited | 2-Loss: lockdown | 3-Loss: stop)
@@ -2040,46 +1996,37 @@ class LiveTradeDaemon:
         self._evaluate_strategy_signal(now)
 
     def _evaluate_strategy_signal(self, now: datetime):
-        """Evaluates Opt+VIX SF CFG2 (SSOT), Dual XGBoost + Macro, NMS Supertrend 3m, or Multi-Edge Sniper v2 setups."""
+        """Evaluates Opt+VIX SF SSOT (identical to BacktestEngine & PaperDaemon)."""
         eq_strat = str(getattr(self, "equity_strategy", "") or "").lower()
-        if "optvix" in eq_strat or "opt_vix" in eq_strat:
-            try:
-                from trading_engine.backtest_engine.optvix_sf_engine import _load_model, _load_spot_and_options_from_db
-                from trading_engine.quant_core.strategies.optvix_sf_core import evaluate_optvix_sf_live_signal
-                hm_now = now.strftime("%H:%M")
-                if "09:20" <= hm_now <= "15:00":
-                    today_s = now.strftime("%Y-%m-%d")
-                    merged_df, _ = _load_spot_and_options_from_db(today_s, today_s)
-                    sig_res = evaluate_optvix_sf_live_signal(merged_df, _load_model())
-                    if sig_res.get("sig", 0) in (1, 2):
-                        p_dir = sig_res["p_call"] if sig_res["sig"] == 1 else sig_res["p_put"]
-                        logger.info(
-                            f"🧪 [OPTVIX-SF LIVE SIGNAL] {sig_res['direction']} | Spot: {sig_res['spot_price']:.2f} | "
-                            f"P={p_dir:.3f} | T={sig_res['target_pts']} SL={sig_res['sl_pts']} | Trail=OFF"
-                        )
-                        if self.index_live_mode == "Automatic":
-                            self._open_live_trade(
-                                direction=sig_res["direction"],
-                                strategy_name="Opt+VIX Scale-Free CFG2",
-                                probability=f"{p_dir*100:.1f}%",
-                                spot_price=float(sig_res["spot_price"]),
-                                now=now,
-                            )
-                            if getattr(self, "active_trade", None) and self.active_trade.get("strategy") == "Opt+VIX Scale-Free CFG2":
-                                self.active_trade["trailing_sl_disabled"] = True
-                                self.active_trade["spot_target"] = sig_res["spot_target"]
-                                self.active_trade["spot_sl"] = sig_res["spot_sl"]
-                        elif self.index_live_mode == "Manual":
-                            self._create_ai_recommendation(
-                                segment="index",
-                                direction=sig_res["direction"],
-                                strategy_name="Opt+VIX Scale-Free CFG2",
-                                probability=f"{p_dir*100:.1f}%",
-                                spot_price=float(sig_res["spot_price"]),
-                                now=now,
-                            )
-            except Exception as e:
-                logger.warning(f"Opt+VIX-SF Live evaluation error: {e}")
+        if "optvix" in eq_strat or "opt_vix" in eq_strat or eq_strat in ("", "auto"):
+            from trading_engine.quant_core.strategies.optvix_sf_core import run_optvix_sf_signal_evaluation
+            def _on_live_sig(sig_res, p_dir, depth_snap):
+                if self.index_live_mode == "Automatic":
+                    self._open_live_trade(
+                        direction=sig_res["direction"],
+                        strategy_name=sig_res["strategy_name"],
+                        probability=f"{p_dir*100:.1f}%",
+                        spot_price=float(sig_res["spot_price"]),
+                        now=now,
+                    )
+                    if getattr(self, "active_trade", None) and str(self.active_trade.get("strategy", "")).startswith("Opt+VIX"):
+                        self.active_trade["trailing_sl_disabled"] = True
+                        self.active_trade["spot_target"] = sig_res["spot_target"]
+                        self.active_trade["spot_sl"] = sig_res["spot_sl"]
+                        self.active_trade["enforce_horizon"] = bool(sig_res.get("enforce_horizon", False))
+                        self.active_trade["max_hold_minutes"] = int(sig_res.get("max_hold_minutes", 0))
+                        self.active_trade["entry_time_iso"] = now.isoformat()
+                        self.active_trade["entry_depth_snapshot"] = depth_snap
+                elif self.index_live_mode == "Manual":
+                    self._create_ai_recommendation(
+                        segment="index",
+                        direction=sig_res["direction"],
+                        strategy_name=sig_res["strategy_name"],
+                        probability=f"{p_dir*100:.1f}%",
+                        spot_price=float(sig_res["spot_price"]),
+                        now=now,
+                    )
+            run_optvix_sf_signal_evaluation(self, now, "LIVE", _on_live_sig)
             return
 
         from trading_engine.core.sync_switches import is_switch_enabled
@@ -2308,6 +2255,14 @@ class LiveTradeDaemon:
         if seg_key == "index":
             eff_avail_equity = self.available_fno if self.available_fno > 0 else self.equity_available_capital
             self.equity_available_capital = eff_avail_equity
+            from trading_engine.quant_core.strategies.optvix_sf_core import (
+                DEFAULT_MAX_LOTS,
+                DEFAULT_SIZING_MODE,
+                is_optvix_strategy_name,
+            )
+            _is_optvix_rec = is_optvix_strategy_name(strategy_name) or is_optvix_strategy_name(getattr(self, "equity_strategy", ""))
+            from trading_engine.quant_core.strategies.optvix_sf_core import get_profile_sizing_defaults
+            _ov_sizing, _ov_max_lots = get_profile_sizing_defaults(strategy_name or getattr(self, "equity_strategy", ""))
             plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
                 spot_price=spot_price,
                 direction=direction,
@@ -2315,10 +2270,11 @@ class LiveTradeDaemon:
                 capital=self.equity_capital,
                 available_capital=eff_avail_equity,
                 risk_pct=self.risk_pct,
-                sizing_mode=getattr(self, "sizing_mode", "compounding_7pct"),
+                sizing_mode=_ov_sizing if _is_optvix_rec else getattr(self, "sizing_mode", "compounding_7pct"),
                 broker_adapter=feed_adapter,
                 use_live_bus=True,
                 require_real_data=strict_real,
+                pos_overrides={"max_lots": _ov_max_lots} if _is_optvix_rec else None,
                 enable_smart_strike=False,
                 allow_basket=getattr(self, "allow_basket", False),
             )
@@ -2484,6 +2440,125 @@ class LiveTradeDaemon:
         )
         return rec
 
+    def _apply_buy_fill_to_trade(self, trade_obj: Dict[str, Any], order_res: Dict[str, Any], lot_size: int = 65, is_partial: bool = False) -> None:
+        """Reconciles full or partial BUY fill onto trade_obj so real open units are ALWAYS tracked."""
+        filled_q = int(order_res.get("filled_units") or trade_obj.get("units") or 0)
+        eff_ls = max(1, int(lot_size or 65))
+        if filled_q > 0 and (is_partial or filled_q != int(trade_obj.get("units") or 0)):
+            trade_obj["units"] = filled_q
+            trade_obj["quantity"] = filled_q
+            trade_obj["lots"] = max(1, filled_q // eff_ls)
+        trade_obj["n_slices"] = max(1, int(order_res.get("n_slices") or 1))
+        trade_obj["broker_order_id"] = order_res.get("order_id")
+        if is_partial:
+            trade_obj["broker_status"] = "PARTIAL_FILLED"
+            logger.critical(
+                f"🚨 [PARTIAL BUY FILL - POSITION KEPT TRACKED] {trade_obj.get('contract')} | "
+                f"Filled={filled_q}/{order_res.get('requested_units')} ({trade_obj['lots']} lots) | "
+                f"OrderIDs={order_res.get('order_ids')} | Err={order_res.get('message')}"
+            )
+        else:
+            trade_obj["broker_status"] = "FILLED"
+
+    def update_depth(self, tick: Dict[str, Any]) -> None:
+        """Caches the latest Best-5 market depth snapshot for a symbol (non-blocking, in-memory only)."""
+        sym = str((tick or {}).get("symbol") or "").strip()
+        if not sym:
+            return
+        bids = tick.get("bids") or []
+        asks = tick.get("asks") or []
+        if not (bids or asks):
+            return
+        snap = dict(tick)
+        snap["_monotonic_ts"] = time.monotonic()
+        self._latest_depth_by_symbol[sym] = snap
+
+    def _get_passive_limit_settings(self) -> Tuple[bool, float, float]:
+        """Returns (enabled, timeout_sec, max_depth_age_sec). Env ENABLE_PASSIVE_LIMIT_ENTRY overrides config."""
+        enabled = False
+        timeout_sec = 3.0
+        max_age_sec = 2.0
+        try:
+            from trading_engine.core.app_config import app_config_manager
+            live_cfg = getattr(app_config_manager._config, "live", None)
+            if live_cfg is not None:
+                enabled = bool(getattr(live_cfg, "passive_limit_entry", False))
+                timeout_sec = max(0.5, float(getattr(live_cfg, "passive_limit_timeout_sec", 3.0)))
+                max_age_sec = max(0.25, float(getattr(live_cfg, "passive_limit_max_depth_age_sec", 2.0)))
+        except Exception:
+            pass
+        env_val = os.getenv("ENABLE_PASSIVE_LIMIT_ENTRY")
+        if env_val is not None:
+            enabled = str(env_val).strip().lower() in ("1", "true", "yes", "on")
+        return enabled, timeout_sec, max_age_sec
+
+    @staticmethod
+    def compute_passive_limit_buy_price(
+        depth_snapshot: Optional[Dict[str, Any]],
+        max_age_sec: float = 2.0,
+        tick_size: float = 0.05,
+        max_spread_pct: float = 2.0,
+        max_spread_abs: float = 2.0,
+    ) -> Optional[float]:
+        """
+        Computes a passive NSE tick-rounded limit BUY price from a fresh Best-5 snapshot.
+        Returns None if depth is missing, stale, crossed/empty, or spread exceeds sanity limits.
+        Guarantees best_bid <= limit_px < best_ask so the order rests passively without crossing.
+        """
+        if not isinstance(depth_snapshot, dict):
+            return None
+        mono_ts = depth_snapshot.get("_monotonic_ts")
+        if mono_ts is not None:
+            try:
+                if (time.monotonic() - float(mono_ts)) > float(max_age_sec):
+                    return None
+            except Exception:
+                return None
+        bids = depth_snapshot.get("bids") or []
+        asks = depth_snapshot.get("asks") or []
+        if not bids or not asks:
+            return None
+        try:
+            best_bid = float(bids[0].get("p") or 0.0)
+            best_ask = float(asks[0].get("p") or 0.0)
+        except Exception:
+            return None
+        if best_bid <= 0 or best_ask <= 0 or best_ask <= best_bid:
+            return None
+        spread = best_ask - best_bid
+        mid = (best_bid + best_ask) / 2.0
+        if spread > max_spread_abs or (mid > 0 and (spread / mid) * 100.0 > max_spread_pct):
+            return None
+        rounded_mid = round(round(mid / tick_size) * tick_size, 2)
+        max_passive = round(best_ask - tick_size, 2)
+        limit_px = min(rounded_mid, max_passive)
+        limit_px = max(best_bid, limit_px)
+        return round(limit_px, 2) if (best_bid <= limit_px < best_ask) else None
+
+    @staticmethod
+    def _parse_breeze_order_fill(rec: Dict[str, Any], requested_qty: int) -> Tuple[int, float, str]:
+        """Defensively extracts (filled_qty, avg_price, normalized_status) from a Breeze get_order_detail record."""
+        status = str(rec.get("status") or "").strip().lower()
+        avg_px = float(rec.get("average_price") or 0.0)
+        req_q = max(0, int(requested_qty or 0))
+        filled_q = 0
+        if status in ("executed", "complete", "filled"):
+            filled_q = req_q
+        else:
+            raw_pending = rec.get("pending_quantity")
+            raw_qty = rec.get("quantity")
+            raw_filled = rec.get("filled_quantity") or rec.get("executed_quantity")
+            try:
+                if raw_filled is not None and str(raw_filled).strip() != "":
+                    filled_q = max(0, min(req_q, int(float(raw_filled))))
+                elif raw_pending is not None and str(raw_pending).strip() != "":
+                    total_q = int(float(raw_qty)) if (raw_qty is not None and str(raw_qty).strip() != "") else req_q
+                    pend_q = int(float(raw_pending))
+                    filled_q = max(0, min(req_q, total_q - pend_q))
+            except Exception:
+                filled_q = 0
+        return filled_q, avg_px, status
+
     def _place_real_broker_order(
         self,
         action: str,
@@ -2501,14 +2576,22 @@ class LiveTradeDaemon:
         units = int(trade_dict.get("units", trade_dict.get("quantity", 0)))
         lots = int(trade_dict.get("lots", 1))
         from trading_engine.adapters.broker_router import get_trading_broker_for_symbol
+        from trading_engine.core.trading_rules import compute_order_slices
         broker = str(trade_dict.get("trading_broker") or get_trading_broker_for_symbol(symbol)).lower()
+        slice_qtys = compute_order_slices(symbol, units, lots=lots, lot_size=trade_dict.get("lot_size"))
+        if not slice_qtys:
+            return {"status": "error", "order_id": None, "message": f"Invalid order quantity: {units}"}
         now_dt = datetime.now()
 
-        logger.info(f"🚀 [REAL BROKER ORDER DISPATCH] Action={action} | Contract={contract} | Units={units} ({lots} lots) | Broker={broker}")
+        logger.info(
+            f"🚀 [REAL BROKER ORDER DISPATCH] Action={action} | Contract={contract} | "
+            f"Units={units} ({lots} lots, {len(slice_qtys)} slice(s): {slice_qtys}) | Broker={broker}"
+        )
 
         if broker == "breeze":
             try:
                 from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+                import time as _time
                 client = default_breeze_adapter.connect()
                 if not client:
                     err_msg = "Breeze client connection failed or session token expired."
@@ -2532,66 +2615,248 @@ class LiveTradeDaemon:
                 right_str = bparams.get("right") or ("Call" if option_type == "CE" else "Put")
                 strike_str = str(bparams.get("strike_price") or int(strike))
                 expiry_str = bparams.get("expiry_date") or ""
-
                 act_str = action.lower()
                 validity_date_str = now_dt.strftime("%Y-%m-%d")
 
-                self.api_calls_count += 1
+                order_ids: List[str] = []
+                filled_qty = 0
+                vwap_num = 0.0
+                last_res: Any = None
+                last_msg = "Order placed successfully"
 
-                res = client.place_order(
-                    stock_code=stk_code,
-                    exchange_code=exch_code,
-                    product=prod_type,
-                    action=act_str,
-                    order_type="market",
-                    stoploss="",
-                    quantity=str(units),
-                    price="",
-                    validity="day",
-                    validity_date=validity_date_str,
-                    disclosed_quantity="0",
-                    expiry_date=expiry_str,
-                    right=right_str,
-                    strike_price=strike_str
-                )
+                passive_enabled, passive_timeout_sec, passive_max_depth_age = self._get_passive_limit_settings()
+                use_passive_buy = bool(passive_enabled and act_str == "buy" and symbol == "NIFTY")
 
-                logger.info(f"📡 [BREEZE PLACE_ORDER RESPONSE] {res}")
+                _TERMINAL_FILL_STATUSES = {"executed", "complete", "filled"}
+                _TERMINAL_CANCEL_STATUSES = {"cancelled", "canceled", "partially executed and cancelled", "expired"}
+                _TERMINAL_REJECT_STATUSES = {"rejected", "failed"}
 
-                if isinstance(res, dict) and res.get("Status") == 200 and res.get("Success"):
-                    succ = res["Success"]
-                    order_id = str(succ.get("order_id") or "")
-                    msg = str(succ.get("message") or "Order placed successfully")
-                    logger.info(f"✅ [REAL BROKER ORDER FILLED] OrderID: {order_id} | {msg}")
+                for s_idx, sqty in enumerate(slice_qtys):
+                    if s_idx > 0:
+                        _time.sleep(0.25)
 
-                    # Immediately query confirmed execution price from Breeze order book
-                    exec_price = 0.0
-                    for attempt in range(4):
-                        try:
-                            import time
-                            time.sleep(0.3)
-                            detail = client.get_order_detail(exchange_code=exch_code, order_id=order_id)
-                            if isinstance(detail, dict) and detail.get("Success"):
-                                order_recs = detail["Success"]
-                                if isinstance(order_recs, list) and len(order_recs) > 0:
-                                    rec = order_recs[0]
-                                    avg_px = float(rec.get("average_price") or 0.0)
-                                    status = str(rec.get("status", "")).strip().lower()
-                                    if avg_px > 0:
-                                        exec_price = avg_px
-                                        logger.info(f"🎯 [BREEZE FILL RECONCILED] OrderID: {order_id} | Status: {status} | AvgPrice: ₹{exec_price:.2f}")
-                                        break
-                        except Exception as e:
-                            logger.warning(f"Breeze fill reconcile attempt {attempt+1} error for {order_id}: {e}")
+                    limit_px: Optional[float] = None
+                    if use_passive_buy:
+                        depth_snap = (
+                            trade_dict.get("depth_snapshot")
+                            or trade_dict.get("entry_depth_snapshot")
+                            or self._latest_depth_by_symbol.get(contract)
+                        )
+                        limit_px = self.compute_passive_limit_buy_price(
+                            depth_snap, max_age_sec=passive_max_depth_age
+                        )
 
-                    return {"status": "success", "order_id": order_id, "execution_price": exec_price, "message": msg, "raw": res}
-                else:
-                    err_text = ""
-                    if isinstance(res, dict):
-                        err_text = str(res.get("Error") or res.get("message") or res)
+                    remaining_qty = sqty
+
+                    if limit_px is not None:
+                        self.api_calls_count += 1
+                        lim_res = client.place_order(
+                            stock_code=stk_code,
+                            exchange_code=exch_code,
+                            product=prod_type,
+                            action=act_str,
+                            order_type="limit",
+                            stoploss="",
+                            quantity=str(sqty),
+                            price=f"{limit_px:.2f}",
+                            validity="day",
+                            validity_date=validity_date_str,
+                            disclosed_quantity="0",
+                            expiry_date=expiry_str,
+                            right=right_str,
+                            strike_price=strike_str,
+                        )
+                        last_res = lim_res
+                        logger.info(
+                            f"📡 [BREEZE PASSIVE LIMIT SLICE {s_idx+1}/{len(slice_qtys)} qty={sqty} @ ₹{limit_px:.2f}] {lim_res}"
+                        )
+                        if not (isinstance(lim_res, dict) and lim_res.get("Status") == 200 and lim_res.get("Success")):
+                            err_text = str((lim_res.get("Error") or lim_res.get("message") or lim_res) if isinstance(lim_res, dict) else lim_res)
+                            logger.error(
+                                f"❌ [BREEZE PASSIVE LIMIT SLICE {s_idx+1}/{len(slice_qtys)} REJECTED] "
+                                f"qty={sqty} | filled_so_far={filled_qty}/{units} | order_ids={order_ids} | Error: {err_text}"
+                            )
+                            return {
+                                "status": "error",
+                                "order_id": ",".join(order_ids) if order_ids else None,
+                                "order_ids": order_ids,
+                                "n_slices": len(order_ids),
+                                "filled_units": filled_qty,
+                                "requested_units": units,
+                                "partial_fill": filled_qty > 0,
+                                "execution_price": round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0,
+                                "message": f"Passive limit slice {s_idx+1}/{len(slice_qtys)} rejected (filled {filled_qty}/{units}): {err_text}",
+                                "raw": lim_res,
+                            }
+
+                        lim_succ = lim_res["Success"]
+                        lim_oid = str(lim_succ.get("order_id") or "")
+                        order_ids.append(lim_oid)
+                        last_msg = str(lim_succ.get("message") or last_msg)
+
+                        lim_filled = 0
+                        lim_px = 0.0
+                        lim_status = ""
+                        deadline = _time.monotonic() + passive_timeout_sec
+                        while _time.monotonic() < deadline:
+                            try:
+                                _time.sleep(0.25)
+                                detail = client.get_order_detail(exchange_code=exch_code, order_id=lim_oid)
+                                if isinstance(detail, dict) and detail.get("Success"):
+                                    order_recs = detail["Success"]
+                                    if isinstance(order_recs, list) and len(order_recs) > 0:
+                                        lim_filled, lim_px, lim_status = self._parse_breeze_order_fill(order_recs[0], sqty)
+                                        if lim_status in _TERMINAL_FILL_STATUSES or lim_filled >= sqty:
+                                            lim_filled = sqty
+                                            break
+                                        if lim_status in _TERMINAL_CANCEL_STATUSES or lim_status in _TERMINAL_REJECT_STATUSES:
+                                            break
+                            except Exception as e:
+                                logger.warning(f"Breeze passive limit poll error for {lim_oid}: {e}")
+
+                        if lim_status not in (_TERMINAL_FILL_STATUSES | _TERMINAL_CANCEL_STATUSES | _TERMINAL_REJECT_STATUSES) and lim_filled < sqty:
+                            # Cancel unfilled/partial passive order, then re-poll to confirm final filled qty (prevent double-buy)
+                            try:
+                                cancel_res = client.cancel_order(exchange_code=exch_code, order_id=lim_oid)
+                                logger.info(f"🛑 [BREEZE PASSIVE LIMIT CANCEL] order_id={lim_oid} res={cancel_res}")
+                            except Exception as e:
+                                logger.error(f"Breeze passive limit cancel exception for {lim_oid}: {e}")
+                            for c_att in range(3):
+                                try:
+                                    _time.sleep(0.25)
+                                    detail = client.get_order_detail(exchange_code=exch_code, order_id=lim_oid)
+                                    if isinstance(detail, dict) and detail.get("Success"):
+                                        order_recs = detail["Success"]
+                                        if isinstance(order_recs, list) and len(order_recs) > 0:
+                                            lim_filled, lim_px, lim_status = self._parse_breeze_order_fill(order_recs[0], sqty)
+                                            if lim_status in (_TERMINAL_FILL_STATUSES | _TERMINAL_CANCEL_STATUSES | _TERMINAL_REJECT_STATUSES):
+                                                break
+                                except Exception as e:
+                                    logger.warning(f"Breeze post-cancel reconcile {c_att+1} error for {lim_oid}: {e}")
+
+                        if lim_filled > 0:
+                            filled_qty += lim_filled
+                            if lim_px > 0:
+                                vwap_num += lim_px * lim_filled
+                        remaining_qty = max(0, sqty - lim_filled)
+
+                        if remaining_qty > 0 and lim_status in _TERMINAL_REJECT_STATUSES:
+                            return {
+                                "status": "error",
+                                "order_id": ",".join(order_ids),
+                                "order_ids": order_ids,
+                                "n_slices": len(order_ids),
+                                "filled_units": filled_qty,
+                                "requested_units": units,
+                                "partial_fill": filled_qty > 0,
+                                "execution_price": round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0,
+                                "message": f"Passive limit slice {s_idx+1}/{len(slice_qtys)} rejected with status={lim_status}",
+                                "raw": last_res,
+                            }
+
+                        if remaining_qty > 0 and lim_status not in _TERMINAL_CANCEL_STATUSES:
+                            # Cancel did not confirm terminal state — refuse market fallback to avoid double-buy
+                            logger.critical(
+                                f"🚨 [BREEZE PASSIVE LIMIT CANCEL UNCONFIRMED] order_id={lim_oid} status='{lim_status}' "
+                                f"filled={lim_filled}/{sqty} — aborting market fallback to prevent double-buy."
+                            )
+                            return {
+                                "status": "error",
+                                "order_id": ",".join(order_ids),
+                                "order_ids": order_ids,
+                                "n_slices": len(order_ids),
+                                "filled_units": filled_qty,
+                                "requested_units": units,
+                                "partial_fill": filled_qty > 0,
+                                "execution_price": round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0,
+                                "message": f"Passive limit cancel unconfirmed (status={lim_status or 'unknown'}); filled {filled_qty}/{units}",
+                                "raw": last_res,
+                            }
+
+                        if remaining_qty == 0:
+                            logger.info(
+                                f"✅ [BREEZE PASSIVE LIMIT FILLED] order_id={lim_oid} qty={lim_filled} @ ₹{lim_px:.2f} (limit ₹{limit_px:.2f})"
+                            )
+                            continue
+                        logger.info(
+                            f"↩️ [BREEZE PASSIVE LIMIT FALLBACK TO MARKET] order_id={lim_oid} filled={lim_filled}/{sqty}, remaining={remaining_qty}"
+                        )
+
+                    self.api_calls_count += 1
+                    res = client.place_order(
+                        stock_code=stk_code,
+                        exchange_code=exch_code,
+                        product=prod_type,
+                        action=act_str,
+                        order_type="market",
+                        stoploss="",
+                        quantity=str(remaining_qty),
+                        price="",
+                        validity="day",
+                        validity_date=validity_date_str,
+                        disclosed_quantity="0",
+                        expiry_date=expiry_str,
+                        right=right_str,
+                        strike_price=strike_str,
+                    )
+                    last_res = res
+                    logger.info(f"📡 [BREEZE PLACE_ORDER SLICE {s_idx+1}/{len(slice_qtys)} qty={remaining_qty}] {res}")
+
+                    if isinstance(res, dict) and res.get("Status") == 200 and res.get("Success"):
+                        succ = res["Success"]
+                        oid = str(succ.get("order_id") or "")
+                        order_ids.append(oid)
+                        last_msg = str(succ.get("message") or last_msg)
+                        leg_px = 0.0
+                        for attempt in range(4):
+                            try:
+                                _time.sleep(0.3)
+                                detail = client.get_order_detail(exchange_code=exch_code, order_id=oid)
+                                if isinstance(detail, dict) and detail.get("Success"):
+                                    order_recs = detail["Success"]
+                                    if isinstance(order_recs, list) and len(order_recs) > 0:
+                                        avg_px = float(order_recs[0].get("average_price") or 0.0)
+                                        if avg_px > 0:
+                                            leg_px = avg_px
+                                            break
+                            except Exception as e:
+                                logger.warning(f"Breeze fill reconcile attempt {attempt+1} error for {oid}: {e}")
+                        filled_qty += remaining_qty
+                        if leg_px > 0:
+                            vwap_num += leg_px * remaining_qty
                     else:
-                        err_text = str(res)
-                    logger.error(f"❌ [REAL BROKER ORDER FAILED] Error: {err_text}")
-                    return {"status": "error", "order_id": None, "message": err_text, "raw": res}
+                        err_text = str((res.get("Error") or res.get("message") or res) if isinstance(res, dict) else res)
+                        logger.error(
+                            f"❌ [BREEZE SLICE {s_idx+1}/{len(slice_qtys)} FAILED] qty={remaining_qty} | "
+                            f"filled_so_far={filled_qty}/{units} | order_ids={order_ids} | Error: {err_text}"
+                        )
+                        return {
+                            "status": "error",
+                            "order_id": ",".join(order_ids) if order_ids else None,
+                            "order_ids": order_ids,
+                            "n_slices": len(order_ids),
+                            "filled_units": filled_qty,
+                            "requested_units": units,
+                            "partial_fill": filled_qty > 0,
+                            "execution_price": round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0,
+                            "message": f"Slice {s_idx+1}/{len(slice_qtys)} failed (filled {filled_qty}/{units}): {err_text}",
+                            "raw": res,
+                        }
+
+                exec_price = round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0
+                logger.info(f"✅ [REAL BROKER ORDER FILLED] OrderIDs={order_ids} | Slices={len(order_ids)} | VWAP=₹{exec_price:.2f}")
+                return {
+                    "status": "success",
+                    "order_id": ",".join(order_ids),
+                    "order_ids": order_ids,
+                    "n_slices": len(order_ids),
+                    "filled_units": filled_qty,
+                    "requested_units": units,
+                    "partial_fill": False,
+                    "execution_price": exec_price,
+                    "message": last_msg,
+                    "raw": last_res,
+                }
 
             except Exception as exc:
                 logger.exception(f"❌ [REAL BROKER ORDER EXCEPTION] {exc}")
@@ -2600,6 +2865,7 @@ class LiveTradeDaemon:
         elif broker == "kite":
             try:
                 from trading_engine.adapters.kite_adapter import default_kite_adapter
+                import time as _time
                 adapter = default_kite_adapter
                 if not getattr(adapter, "is_connected", False):
                     adapter.connect()
@@ -2629,35 +2895,70 @@ class LiveTradeDaemon:
                 ttype = kite.TRANSACTION_TYPE_BUY if action.upper() == "BUY" else kite.TRANSACTION_TYPE_SELL
                 prod = kite.PRODUCT_NRML
 
-                order_id = kite.place_order(
-                    variety=kite.VARIETY_REGULAR,
-                    exchange=exch,
-                    tradingsymbol=tsym,
-                    transaction_type=ttype,
-                    quantity=units,
-                    product=prod,
-                    order_type=kite.ORDER_TYPE_MARKET
-                )
-                logger.info(f"✅ [KITE ORDER FILLED] OrderID: {order_id} | Tradingsymbol: {tsym} | Exch: {exch}")
-
-                exec_price = 0.0
-                for attempt in range(4):
+                order_ids = []
+                filled_qty = 0
+                vwap_num = 0.0
+                for s_idx, sqty in enumerate(slice_qtys):
+                    if s_idx > 0:
+                        _time.sleep(0.25)
                     try:
-                        import time
-                        time.sleep(0.3)
-                        orders = kite.order_history(order_id)
-                        if isinstance(orders, list) and len(orders) > 0:
-                            last_order = orders[-1]
-                            avg_px = float(last_order.get("average_price") or 0.0)
-                            status = str(last_order.get("status", "")).strip().upper()
-                            if avg_px > 0:
-                                exec_price = avg_px
-                                logger.info(f"🎯 [KITE FILL RECONCILED] OrderID: {order_id} | Status: {status} | AvgPrice: ₹{exec_price:.2f}")
-                                break
-                    except Exception as e:
-                        logger.warning(f"Kite fill reconcile attempt {attempt+1} error for {order_id}: {e}")
+                        oid = str(kite.place_order(
+                            variety=kite.VARIETY_REGULAR,
+                            exchange=exch,
+                            tradingsymbol=tsym,
+                            transaction_type=ttype,
+                            quantity=sqty,
+                            product=prod,
+                            order_type=kite.ORDER_TYPE_MARKET,
+                        ))
+                        order_ids.append(oid)
+                    except Exception as ex_slice:
+                        logger.error(
+                            f"❌ [KITE SLICE {s_idx+1}/{len(slice_qtys)} FAILED] qty={sqty} | "
+                            f"filled_so_far={filled_qty}/{units} | order_ids={order_ids} | Error: {ex_slice}"
+                        )
+                        return {
+                            "status": "error",
+                            "order_id": ",".join(order_ids) if order_ids else None,
+                            "order_ids": order_ids,
+                            "n_slices": len(order_ids),
+                            "filled_units": filled_qty,
+                            "requested_units": units,
+                            "partial_fill": filled_qty > 0,
+                            "execution_price": round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0,
+                            "message": f"Kite slice {s_idx+1}/{len(slice_qtys)} failed (filled {filled_qty}/{units}): {ex_slice}",
+                        }
 
-                return {"status": "success", "order_id": str(order_id), "execution_price": exec_price, "message": "Kite order placed", "raw": order_id}
+                    leg_px = 0.0
+                    for attempt in range(4):
+                        try:
+                            _time.sleep(0.3)
+                            orders = kite.order_history(oid)
+                            if isinstance(orders, list) and len(orders) > 0:
+                                avg_px = float(orders[-1].get("average_price") or 0.0)
+                                if avg_px > 0:
+                                    leg_px = avg_px
+                                    break
+                        except Exception as e:
+                            logger.warning(f"Kite fill reconcile attempt {attempt+1} error for {oid}: {e}")
+                    filled_qty += sqty
+                    if leg_px > 0:
+                        vwap_num += leg_px * sqty
+
+                exec_price = round(vwap_num / filled_qty, 2) if (filled_qty > 0 and vwap_num > 0) else 0.0
+                logger.info(f"✅ [KITE ORDER FILLED] OrderIDs={order_ids} | Slices={len(order_ids)} | VWAP=₹{exec_price:.2f}")
+                return {
+                    "status": "success",
+                    "order_id": ",".join(order_ids),
+                    "order_ids": order_ids,
+                    "n_slices": len(order_ids),
+                    "filled_units": filled_qty,
+                    "requested_units": units,
+                    "partial_fill": False,
+                    "execution_price": exec_price,
+                    "message": "Kite order placed",
+                    "raw": order_ids[-1] if order_ids else None,
+                }
 
             except Exception as exc:
                 logger.exception(f"❌ [KITE ORDER EXCEPTION] {exc}")
@@ -2737,6 +3038,14 @@ class LiveTradeDaemon:
         eff_avail_equity = self.available_fno if self.available_fno > 0 else self.equity_available_capital
         self.equity_available_capital = eff_avail_equity
         nifty_bars_hist = self.bar_history.get("NIFTY") or self.bar_history.get("NIFTY 50") or []
+        from trading_engine.quant_core.strategies.optvix_sf_core import (
+            DEFAULT_MAX_LOTS,
+            DEFAULT_SIZING_MODE,
+            is_optvix_strategy_name,
+        )
+        _is_optvix_live = is_optvix_strategy_name(strategy_name) or is_optvix_strategy_name(getattr(self, "equity_strategy", ""))
+        from trading_engine.quant_core.strategies.optvix_sf_core import get_profile_sizing_defaults
+        _ov_sizing, _ov_max_lots = get_profile_sizing_defaults(strategy_name or getattr(self, "equity_strategy", ""))
         plan = UnifiedAITraderStrategy.build_nifty_entry_plan(
             spot_price=spot_price,
             direction=direction,
@@ -2744,10 +3053,11 @@ class LiveTradeDaemon:
             capital=self.equity_capital,
             available_capital=eff_avail_equity,
             risk_pct=self.risk_pct,
-            sizing_mode=getattr(self, "sizing_mode", "compounding_7pct"),
+            sizing_mode=_ov_sizing if _is_optvix_live else getattr(self, "sizing_mode", "compounding_7pct"),
             broker_adapter=feed_adapter,
             use_live_bus=True,
             require_real_data=strict_real,
+            pos_overrides={"max_lots": _ov_max_lots} if _is_optvix_live else None,
             enable_smart_strike=False,
             allow_basket=getattr(self, "allow_basket", False),
             bars=nifty_bars_hist,
@@ -2828,7 +3138,9 @@ class LiveTradeDaemon:
 
         if self.execution_mode == "LIVE":
             order_res = self._place_real_broker_order("BUY", trade_obj)
-            if order_res.get("status") != "success":
+            _filled_q = int(order_res.get("filled_units") or 0)
+            _is_part = bool(order_res.get("partial_fill"))
+            if order_res.get("status") != "success" and _filled_q <= 0:
                 # Rollback blocked capital
                 self.equity_blocked_capital = 0.0
                 self.equity_available_capital = self.equity_capital
@@ -2836,8 +3148,9 @@ class LiveTradeDaemon:
                     f"❌ [LIVE TRADE REJECTED BY BROKER] {order_res.get('message')} - Capital unblocked."
                 )
                 return
-            trade_obj["broker_status"] = "FILLED"
-            trade_obj["broker_order_id"] = order_res.get("order_id")
+            self._apply_buy_fill_to_trade(trade_obj, order_res, lot_size=int(plan.get("lot_size") or 65), is_partial=_is_part)
+            units = trade_obj["units"]
+            lots = trade_obj["lots"]
             actual_fill = float(order_res.get("execution_price") or 0.0)
             if actual_fill > 0:
                 trade_obj["entry_price"] = actual_fill
@@ -2854,8 +3167,13 @@ class LiveTradeDaemon:
                 self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
                 logger.info(
                     f"🎯 [LIVE NIFTY RE-ANCHORED TO REAL BROKER FILL] Entry: ₹{actual_fill:.2f} | "
-                    f"TGT: ₹{trade_obj['target']} | SL: ₹{trade_obj['sl']} | Blocked: ₹{actual_margin:,.2f}"
+                    f"Units: {units} ({lots} lots) | TGT: ₹{trade_obj['target']} | SL: ₹{trade_obj['sl']} | Blocked: ₹{actual_margin:,.2f}"
                 )
+            elif _is_part:
+                actual_margin = round(float(trade_obj["entry_price"]) * units, 2)
+                trade_obj["blocked_margin"] = actual_margin
+                self.equity_blocked_capital = actual_margin
+                self.equity_available_capital = round(self.equity_capital - self.equity_blocked_capital, 2)
         else:
             trade_obj["broker_status"] = "MOCKED_FILLED"
 
@@ -2992,15 +3310,18 @@ class LiveTradeDaemon:
 
         if self.execution_mode == "LIVE":
             order_res = self._place_real_broker_order("BUY", trade_obj)
-            if order_res.get("status") != "success":
+            _filled_q = int(order_res.get("filled_units") or 0)
+            _is_part = bool(order_res.get("partial_fill"))
+            if order_res.get("status") != "success" and _filled_q <= 0:
                 self.equity_blocked_capital = 0.0
                 self.equity_available_capital = self.equity_capital
                 logger.error(
                     f"❌ [LIVE SENSEX TRADE REJECTED BY BROKER] {order_res.get('message')} - Capital unblocked."
                 )
                 return
-            trade_obj["broker_status"] = "FILLED"
-            trade_obj["broker_order_id"] = order_res.get("order_id")
+            self._apply_buy_fill_to_trade(trade_obj, order_res, lot_size=int(plan.get("lot_size") or 20), is_partial=_is_part)
+            units = trade_obj["units"]
+            lots = trade_obj["lots"]
             actual_fill = float(order_res.get("execution_price") or 0.0)
             if actual_fill > 0:
                 trade_obj["entry_price"] = actual_fill
@@ -3152,15 +3473,18 @@ class LiveTradeDaemon:
 
         if self.execution_mode == "LIVE":
             order_res = self._place_real_broker_order("BUY", trade_obj)
-            if order_res.get("status") != "success":
+            _filled_q = int(order_res.get("filled_units") or 0)
+            _is_part = bool(order_res.get("partial_fill"))
+            if order_res.get("status") != "success" and _filled_q <= 0:
                 self.commodity_blocked_capital = 0.0
                 self.commodity_available_capital = self.commodity_capital
                 logger.error(
                     f"❌ [COMMODITY LIVE TRADE REJECTED BY BROKER] {order_res.get('message')} - Capital unblocked."
                 )
                 return
-            trade_obj["broker_status"] = "FILLED"
-            trade_obj["broker_order_id"] = order_res.get("order_id")
+            self._apply_buy_fill_to_trade(trade_obj, order_res, lot_size=int(plan.get("lot_size") or 100), is_partial=_is_part)
+            units = trade_obj["units"]
+            lots = trade_obj["lots"]
             actual_fill = float(order_res.get("execution_price") or 0.0)
             if actual_fill > 0:
                 trade_obj["entry_price"] = actual_fill
@@ -3317,15 +3641,18 @@ class LiveTradeDaemon:
 
         if self.execution_mode == "LIVE":
             order_res = self._place_real_broker_order("BUY", trade_obj)
-            if order_res.get("status") != "success":
+            _filled_q = int(order_res.get("filled_units") or 0)
+            _is_part = bool(order_res.get("partial_fill"))
+            if order_res.get("status") != "success" and _filled_q <= 0:
                 self.gold_blocked_capital = 0.0
                 self.gold_available_capital = self.gold_capital
                 logger.error(
                     f"❌ [GOLD LIVE TRADE REJECTED BY BROKER] {order_res.get('message')} - Capital unblocked."
                 )
                 return
-            trade_obj["broker_status"] = "FILLED"
-            trade_obj["broker_order_id"] = order_res.get("order_id")
+            self._apply_buy_fill_to_trade(trade_obj, order_res, lot_size=int(plan.get("lot_size") or 100), is_partial=_is_part)
+            units = trade_obj["units"]
+            lots = trade_obj["lots"]
             actual_fill = float(order_res.get("execution_price") or 0.0)
             if actual_fill > 0:
                 trade_obj["entry_price"] = actual_fill
@@ -3393,7 +3720,7 @@ class LiveTradeDaemon:
         broker_exit_error = None
         actual_exit_price = exit_price
 
-        if pos.get("execution_mode") == "LIVE" and pos.get("broker_status") == "FILLED":
+        if pos.get("execution_mode") == "LIVE" and pos.get("broker_status") in ("FILLED", "PARTIAL_FILLED"):
             sell_res = self._place_real_broker_order("SELL", pos)
             if sell_res.get("status") == "success":
                 broker_exit_id = sell_res.get("order_id")
@@ -3404,6 +3731,32 @@ class LiveTradeDaemon:
                     logger.info(f"🎯 [REAL BROKER EXIT ORDER CONFIRMED] OrderID: {broker_exit_id} @ ₹{actual_exit_price:.2f}")
                 else:
                     logger.info(f"✅ [REAL BROKER EXIT ORDER FILLED] OrderID: {broker_exit_id}")
+            elif sell_res.get("partial_fill") and int(sell_res.get("filled_units") or 0) > 0:
+                sold_q = int(sell_res["filled_units"])
+                rem_q = max(0, int(pos.get("units") or 0) - sold_q)
+                eff_ls = max(1, int(pos.get("lot_size") or 65))
+                if rem_q > 0:
+                    pos["units"] = rem_q
+                    pos["quantity"] = rem_q
+                    pos["lots"] = max(1, rem_q // eff_ls)
+                    pos["broker_status"] = "PARTIAL_FILLED"
+                    pos.pop("_is_closing", None)
+                    _tid = str(pos.get("id") or pos.get("trade_id") or "")
+                    if _tid and hasattr(self, "_closing_trade_ids"):
+                        self._closing_trade_ids.discard(_tid)
+                    if hasattr(self, "active_trades") and isinstance(self.active_trades, dict):
+                        self.active_trades[seg_key] = pos
+                    if seg_key == "equity":
+                        self.active_trade = pos
+                    logger.critical(
+                        f"🚨 [PARTIAL EXIT FILL - REMAINING QTY KEPT ACTIVE] {pos.get('contract')} | "
+                        f"Sold={sold_q} | Remaining={rem_q} ({pos['lots']} lots) | "
+                        f"OrderIDs={sell_res.get('order_ids')} | Err={sell_res.get('message')}"
+                    )
+                    self.save_state()
+                    return
+                broker_exit_id = sell_res.get("order_id")
+                broker_exit_status = "FILLED"
             else:
                 broker_exit_status = "FAILED"
                 broker_exit_error = sell_res.get("message")
@@ -3431,7 +3784,15 @@ class LiveTradeDaemon:
             pts = round(exit_price - pos["entry_price"], 2)
 
         gross = round(pts * pos["units"], 2)
-        charges = self.strategy_evaluator.calculate_charges(pos["lots"], pos["units"], is_commodity=is_comm)
+        from trading_engine.core.trading_rules import calculate_trade_charges
+        charges, _charges_breakdown, n_slices = calculate_trade_charges(
+            pos=pos,
+            exit_price=exit_price,
+            is_option=is_option,
+            is_comm=is_comm,
+            strategy_evaluator=self.strategy_evaluator,
+        )
+        pos["n_slices"] = n_slices
         net = round(gross - charges, 2)
         invested = pos["entry_price"] * pos["units"]
         roi = round((net / invested) * 100.0, 2) if invested > 0 else 0.0
@@ -3571,609 +3932,42 @@ class LiveTradeDaemon:
         return idx_cnt, comm_cnt, len(today_trades)
 
     def _parse_trade_exit_dt(self, t: Dict[str, Any], default_dt: datetime) -> datetime:
-        """Robustly extracts trade exit datetime for dynamic pause calculation."""
-        ex_dt_str = t.get("exit_datetime")
-        if ex_dt_str:
-            try:
-                return datetime.fromisoformat(ex_dt_str)
-            except Exception:
-                pass
-        ex_val = t.get("exit_time")
-        if isinstance(ex_val, datetime):
-            return ex_val
-        elif isinstance(ex_val, str) and ":" in ex_val:
-            try:
-                parts = [int(p) for p in ex_val.split(":")]
-                t_date = t.get("date")
-                base_dt = default_dt
-                if t_date:
-                    try:
-                        base_dt = datetime.strptime(t_date, "%Y-%m-%d")
-                    except Exception:
-                        pass
-                return base_dt.replace(
-                    hour=parts[0],
-                    minute=parts[1],
-                    second=parts[2] if len(parts) > 2 else 0,
-                    microsecond=0
-                )
-            except Exception:
-                pass
-        return default_dt
+        """Delegates to SSOT parse_trade_exit_dt in trading_rules.py."""
+        from trading_engine.core.trading_rules import parse_trade_exit_dt
+        return parse_trade_exit_dt(t, default_dt)
 
     def reset_pause(self, segment: str = "all") -> Dict[str, Any]:
-        """
-        Manually resets the cooling pause and consecutive loss streak.
-        segment: 'commodity' | 'index' | 'all'
-        """
-        now = datetime.now()
-        now_iso = now.isoformat()
-        res = {}
-        seg_lower = (segment or "all").lower()
-        if seg_lower in ("commodity", "crude", "mcx", "all"):
-            self.commodity_pause_reset_at = now_iso
-            res["commodity"] = "Cooling pause and loss streak reset successfully"
-        if seg_lower in ("index", "equity", "stock", "nse", "nifty", "sensex", "bse", "all"):
-            self.index_pause_reset_at = now_iso
-            res["index"] = "Cooling pause and loss streak reset successfully"
-        self.save_state()
-        logger.info(f"⚡ [LIVE PAUSE RESET] Manual pause reset applied for segment='{segment}' at {now_iso}")
-        return res
+        """Delegates to SSOT reset_segment_pause in trading_rules.py."""
+        from trading_engine.core.trading_rules import reset_segment_pause
+        return reset_segment_pause(self, segment=segment)
 
     def check_index_dynamic_trade_allowed(
         self,
         now: Optional[datetime] = None,
-        today_str: Optional[str] = None
+        today_str: Optional[str] = None,
+        symbol: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """
-        Evaluates dynamic index (NSE Equity / Options) trade rules independently from Commodity:
-        1. If the day is profitable (today index net P&L > 0) -> Unlimited index trades allowed.
-        2. If 2 or more trades consecutively result in loss -> Take lockdown pause (configurable: index_pause_hours), then try again.
-        3. If 3rd trade (or index_loss_streak_stop) also results in loss -> Stop index trading for the day.
-        4. Completely independent from MCX commodity trades and loss streaks.
-        """
-        if now is None:
-            now = datetime.now()
-        if today_str is None:
-            today_str = now.strftime("%Y-%m-%d")
-
-        today_trades = [t for t in self.trade_history if t.get("date") == today_str]
-        today_index_trades = [t for t in today_trades if not self._is_commodity_trade(t)]
-        idx_cnt = len(today_index_trades)
-
-        # Static fallback if dynamic is disabled
-        if not self.index_dynamic_trade_limit:
-            idx_cnt_all, comm_cnt_all, tot_cnt_all = self.get_today_trade_counts(today_str)
-            if self.max_trades_index > 0 and idx_cnt >= self.max_trades_index:
-                return False, f"Static index trade limit reached ({idx_cnt}/{self.max_trades_index})", {
-                    "dynamic_enabled": False,
-                    "allowed": False,
-                    "day_profitable": False,
-                    "today_index_net": 0.0,
-                    "today_index_count": idx_cnt,
-                    "consecutive_losses": 0,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": f"STATIC CAP ({idx_cnt}/{self.max_trades_index})",
-                    "status_message": f"Static index trade cap of {self.max_trades_index} reached"
-                }
-            return True, "Static index trade allowed", {
-                "dynamic_enabled": False,
-                "allowed": True,
-                "day_profitable": False,
-                "today_index_net": 0.0,
-                "today_index_count": idx_cnt,
-                "consecutive_losses": 0,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": f"STATIC ({idx_cnt}/{self.max_trades_index})",
-                "status_message": "Within static index trade limit"
-            }
-
-        if idx_cnt == 0:
-            return True, "Allowed: First index trade of the day", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": False,
-                "today_index_net": 0.0,
-                "today_index_count": 0,
-                "consecutive_losses": 0,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": "DYNAMIC ACTIVE (0 trades)",
-                "status_message": "Ready for index entry"
-            }
-
-        today_index_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_index_trades), 2)
-        day_profitable = (today_index_net > 0)
-
-        # Count consecutive losses at the end of today's index trades (respecting manual pause reset)
-        consecutive_losses = 0
-        last_loss_exit_dt: Optional[datetime] = None
-        idx_reset_dt: Optional[datetime] = None
-        if self.index_pause_reset_at:
-            try:
-                idx_reset_dt = datetime.fromisoformat(self.index_pause_reset_at)
-            except Exception:
-                pass
-
-        for t in reversed(today_index_trades):
-            ex_dt = self._parse_trade_exit_dt(t, now)
-            if idx_reset_dt and ex_dt <= idx_reset_dt:
-                break
-            net_val = float(t.get("net", t.get("net_pnl", 0.0)))
-            if net_val <= 0:
-                consecutive_losses += 1
-                if last_loss_exit_dt is None:
-                    last_loss_exit_dt = ex_dt
-            else:
-                break
-
-        # Fallback to self.last_equity_exit_time if available and recent
-        if consecutive_losses > 0 and self.last_equity_exit_time and isinstance(self.last_equity_exit_time, datetime):
-            if last_loss_exit_dt is None or self.last_equity_exit_time > last_loss_exit_dt:
-                last_loss_exit_dt = self.last_equity_exit_time
-
-        # Rule 3: Stop for the day if loss streak threshold reached (default 3)
-        if consecutive_losses >= self.index_loss_streak_stop:
-            return False, f"🛑 Index trading stopped for today: {consecutive_losses} consecutive losses reached", {
-                "dynamic_enabled": True,
-                "allowed": False,
-                "day_profitable": day_profitable,
-                "today_index_net": today_index_net,
-                "today_index_count": idx_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": True,
-                "status_label": f"STOPPED TODAY ({consecutive_losses} Losses)",
-                "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
-            }
-
-        # Rule 2: If 2 or more losses happen (loss streak >= pause threshold), enter lockdown cooling pause
-        if consecutive_losses >= self.index_loss_streak_pause:
-            pause_mins = self.index_pause_hours * 60.0
-            elapsed_mins = 0.0
-            if last_loss_exit_dt:
-                elapsed_mins = max(0.0, (now - last_loss_exit_dt).total_seconds() / 60.0)
-
-            if elapsed_mins < pause_mins:
-                rem_mins = round(pause_mins - elapsed_mins, 1)
-                pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
-                pause_until_str = pause_until_dt.strftime("%H:%M")
-                return False, f"⏸️ Index trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
-                    "dynamic_enabled": True,
-                    "allowed": False,
-                    "day_profitable": day_profitable,
-                    "today_index_net": today_index_net,
-                    "today_index_count": idx_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": True,
-                    "pause_remaining_minutes": rem_mins,
-                    "pause_until": pause_until_str,
-                    "is_stopped_for_day": False,
-                    "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
-                    "status_message": f"In {self.index_pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
-                }
-            else:
-                # Pause has expired -> Allowed to try next trade!
-                return True, f"Allowed: Cooling pause of {self.index_pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
-                    "dynamic_enabled": True,
-                    "allowed": True,
-                    "day_profitable": day_profitable,
-                    "today_index_net": today_index_net,
-                    "today_index_count": idx_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": f"RESUMED (Trying Trade #{consecutive_losses + 1})",
-                    "status_message": f"Cooling pause completed after {consecutive_losses} losses; permitted to try next trade"
-                }
-
-        # Rule 1: If the day is profitable, unlimited trades!
-        if day_profitable:
-            return True, f"Allowed: Day is profitable (+₹{today_index_net:,.2f}) - Unlimited index trades", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": True,
-                "today_index_net": today_index_net,
-                "today_index_count": idx_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": f"UNLIMITED (+₹{today_index_net:,.0f} 🟢)",
-                "status_message": "Day is profitable. Unlimited index trades permitted."
-            }
-
-        # Day is not yet profitable, but streak < 2 (0 or 1 loss) -> Allowed
-        return True, f"Allowed: Dynamic index active ({consecutive_losses} loss streak, P&L: ₹{today_index_net:,.2f})", {
-            "dynamic_enabled": True,
-            "allowed": True,
-            "day_profitable": False,
-            "today_index_net": today_index_net,
-            "today_index_count": idx_cnt,
-            "consecutive_losses": consecutive_losses,
-            "is_paused": False,
-            "pause_remaining_minutes": 0.0,
-            "is_stopped_for_day": False,
-            "status_label": f"{idx_cnt}/∞ (Streak: {consecutive_losses}L)",
-            "status_message": f"Active dynamic trading: {consecutive_losses} loss streak"
-        }
+        """Delegates to SSOT check_segment_dynamic_trade_allowed('index')."""
+        from trading_engine.core.trading_rules import check_segment_dynamic_trade_allowed
+        return check_segment_dynamic_trade_allowed(self, "index", now=now, today_str=today_str, symbol=symbol)
 
     def check_commodity_dynamic_trade_allowed(
         self,
         now: Optional[datetime] = None,
-        today_str: Optional[str] = None
+        today_str: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """
-        Evaluates dynamic commodity trade rules:
-        1. If the day is profitable (today net P&L > 0) -> Unlimited trades allowed.
-        2. If 2 trades consecutively result in loss -> Take 2-3 hours pause (default 2.5h), then try again.
-        3. If 3rd trade also results in loss -> Stop commodity trading for the day.
-        """
-        if now is None:
-            now = datetime.now()
-        if today_str is None:
-            today_str = now.strftime("%Y-%m-%d")
-
-        # Static fallback if dynamic is disabled
-        if not self.commodity_dynamic_trade_limit:
-            idx_cnt, comm_cnt, tot_cnt = self.get_today_trade_counts(today_str)
-            if self.max_trades_commodity > 0 and comm_cnt >= self.max_trades_commodity:
-                return False, f"Static commodity trade limit reached ({comm_cnt}/{self.max_trades_commodity})", {
-                    "dynamic_enabled": False,
-                    "allowed": False,
-                    "day_profitable": False,
-                    "today_comm_net": 0.0,
-                    "today_comm_count": comm_cnt,
-                    "consecutive_losses": 0,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": f"STATIC CAP ({comm_cnt}/{self.max_trades_commodity})",
-                    "status_message": f"Static trade cap of {self.max_trades_commodity} reached"
-                }
-            if self.max_trades_per_day > 0 and tot_cnt >= self.max_trades_per_day:
-                return False, f"Static total trade limit reached ({tot_cnt}/{self.max_trades_per_day})", {
-                    "dynamic_enabled": False,
-                    "allowed": False,
-                    "day_profitable": False,
-                    "today_comm_net": 0.0,
-                    "today_comm_count": comm_cnt,
-                    "consecutive_losses": 0,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": f"TOTAL CAP ({tot_cnt}/{self.max_trades_per_day})",
-                    "status_message": f"Total daily trade cap of {self.max_trades_per_day} reached"
-                }
-            return True, "Static commodity trade allowed", {
-                "dynamic_enabled": False,
-                "allowed": True,
-                "day_profitable": False,
-                "today_comm_net": 0.0,
-                "today_comm_count": comm_cnt,
-                "consecutive_losses": 0,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": f"STATIC ({comm_cnt}/{self.max_trades_commodity})",
-                "status_message": "Within static trade limit"
-            }
-
-        today_trades = [t for t in self.trade_history if t.get("date") == today_str]
-        today_comm_trades = [t for t in today_trades if self._is_commodity_trade(t)]
-        comm_cnt = len(today_comm_trades)
-
-        if comm_cnt == 0:
-            return True, "Allowed: First commodity trade of the day", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": False,
-                "today_comm_net": 0.0,
-                "today_comm_count": 0,
-                "consecutive_losses": 0,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": "DYNAMIC ACTIVE (0 trades)",
-                "status_message": "Ready for commodity entry"
-            }
-
-        today_comm_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_comm_trades), 2)
-        day_profitable = (today_comm_net > 0)
-
-        # Count consecutive losses at the end of today's commodity trades (respecting manual pause reset)
-        consecutive_losses = 0
-        last_loss_exit_dt: Optional[datetime] = None
-        comm_reset_dt: Optional[datetime] = None
-        if self.commodity_pause_reset_at:
-            try:
-                comm_reset_dt = datetime.fromisoformat(self.commodity_pause_reset_at)
-            except Exception:
-                pass
-
-        for t in reversed(today_comm_trades):
-            ex_dt = self._parse_trade_exit_dt(t, now)
-            if comm_reset_dt and ex_dt <= comm_reset_dt:
-                break
-            net_val = float(t.get("net", t.get("net_pnl", 0.0)))
-            if net_val <= 0:
-                consecutive_losses += 1
-                if last_loss_exit_dt is None:
-                    last_loss_exit_dt = ex_dt
-            else:
-                break
-
-        # Fallback to self.last_crude_exit_time if available and recent
-        if consecutive_losses > 0 and self.last_crude_exit_time and isinstance(self.last_crude_exit_time, datetime):
-            if last_loss_exit_dt is None or self.last_crude_exit_time > last_loss_exit_dt:
-                last_loss_exit_dt = self.last_crude_exit_time
-
-        # Rule 3: If 3rd trade is also giving loss then stop for the day
-        if consecutive_losses >= self.commodity_loss_streak_stop:
-            return False, f"🛑 Commodity trading stopped for today: {consecutive_losses} consecutive losses reached", {
-                "dynamic_enabled": True,
-                "allowed": False,
-                "day_profitable": day_profitable,
-                "today_comm_net": today_comm_net,
-                "today_comm_count": comm_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": True,
-                "status_label": f"STOPPED TODAY ({consecutive_losses} Losses)",
-                "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
-            }
-
-        # Rule 2: If 2 or more trades consecutively getting loss, pause for configurable commodity_pause_hours
-        if consecutive_losses >= self.commodity_loss_streak_pause:
-            pause_mins = self.commodity_pause_hours * 60.0
-            elapsed_mins = 0.0
-            if last_loss_exit_dt:
-                elapsed_mins = max(0.0, (now - last_loss_exit_dt).total_seconds() / 60.0)
-
-            if elapsed_mins < pause_mins:
-                rem_mins = round(pause_mins - elapsed_mins, 1)
-                pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
-                pause_until_str = pause_until_dt.strftime("%H:%M")
-                return False, f"⏸️ Commodity trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
-                    "dynamic_enabled": True,
-                    "allowed": False,
-                    "day_profitable": day_profitable,
-                    "today_comm_net": today_comm_net,
-                    "today_comm_count": comm_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": True,
-                    "pause_remaining_minutes": rem_mins,
-                    "pause_until": pause_until_str,
-                    "is_stopped_for_day": False,
-                    "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
-                    "status_message": f"In {self.commodity_pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
-                }
-            else:
-                # Pause has expired -> Try again!
-                return True, f"Allowed: Cooling pause of {self.commodity_pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
-                    "dynamic_enabled": True,
-                    "allowed": True,
-                    "day_profitable": day_profitable,
-                    "today_comm_net": today_comm_net,
-                    "today_comm_count": comm_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": "RESUMED (Trying Trade #3)",
-                    "status_message": "Cooling pause completed after 2 losses; permitted to try trade #3"
-                }
-
-        # Rule 1: If the day is profitable, no limit!
-        if day_profitable:
-            return True, f"Allowed: Day is profitable (+₹{today_comm_net:,.2f}) - Unlimited commodity trades", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": True,
-                "today_comm_net": today_comm_net,
-                "today_comm_count": comm_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": f"UNLIMITED (+₹{today_comm_net:,.0f} 🟢)",
-                "status_message": "Day is profitable. Unlimited commodity trades permitted."
-            }
-
-        # Day is not yet profitable, but streak < 2 (0 or 1 loss) -> Allowed
-        return True, f"Allowed: Dynamic commodity active ({consecutive_losses} loss streak, P&L: ₹{today_comm_net:,.2f})", {
-            "dynamic_enabled": True,
-            "allowed": True,
-            "day_profitable": False,
-            "today_comm_net": today_comm_net,
-            "today_comm_count": comm_cnt,
-            "consecutive_losses": consecutive_losses,
-            "is_paused": False,
-            "pause_remaining_minutes": 0.0,
-            "is_stopped_for_day": False,
-            "status_label": f"DYNAMIC ({comm_cnt} trades | ₹{today_comm_net:,.0f})",
-            "status_message": "Active dynamic commodity trading"
-        }
+        """Delegates to SSOT check_segment_dynamic_trade_allowed('commodity')."""
+        from trading_engine.core.trading_rules import check_segment_dynamic_trade_allowed
+        return check_segment_dynamic_trade_allowed(self, "commodity", now=now, today_str=today_str)
 
     def check_gold_dynamic_trade_allowed(
         self,
         now: Optional[datetime] = None,
-        today_str: Optional[str] = None
+        today_str: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """
-        Evaluates dynamic gold trade rules:
-        1. If the day is profitable (today net P&L > 0) -> Unlimited trades allowed.
-        2. If 2 trades consecutively result in loss -> Take 2-2.5 hours pause (default 2h), then try again.
-        3. If 3rd trade also results in loss -> Stop gold trading for the day.
-        """
-        if now is None:
-            now = datetime.now()
-        if today_str is None:
-            today_str = now.strftime("%Y-%m-%d")
-
-        if not getattr(self, "gold_dynamic_trade_limit", True):
-            gold_cnt = len([t for t in self.trade_history if t.get("date") == today_str and self._is_gold_trade(t)])
-            max_g = getattr(self, "max_trades_gold", 0)
-            if max_g > 0 and gold_cnt >= max_g:
-                return False, f"Static gold trade limit reached ({gold_cnt}/{max_g})", {
-                    "dynamic_enabled": False,
-                    "allowed": False,
-                    "day_profitable": False,
-                    "today_gold_net": 0.0,
-                    "today_gold_count": gold_cnt,
-                    "status_label": f"STATIC CAP ({gold_cnt}/{max_g})",
-                    "status_message": f"Static trade cap of {max_g} reached"
-                }
-            return True, "Static gold trade allowed", {
-                "dynamic_enabled": False,
-                "allowed": True,
-                "day_profitable": False,
-                "today_gold_net": 0.0,
-                "today_gold_count": gold_cnt,
-                "status_label": f"STATIC ({gold_cnt}/{max_g})",
-                "status_message": "Within static trade limit"
-            }
-
-        today_trades = [t for t in self.trade_history if t.get("date") == today_str]
-        today_gold_trades = [t for t in today_trades if self._is_gold_trade(t)]
-        gold_cnt = len(today_gold_trades)
-
-        if gold_cnt == 0:
-            return True, "Allowed: First gold trade of the day", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": False,
-                "today_gold_net": 0.0,
-                "today_gold_count": 0,
-                "consecutive_losses": 0,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": "DYNAMIC ACTIVE (0 trades)",
-                "status_message": "Ready for gold entry"
-            }
-
-        today_gold_net = round(sum(float(t.get("net", t.get("net_pnl", 0.0))) for t in today_gold_trades), 2)
-        day_profitable = (today_gold_net > 0)
-
-        consecutive_losses = 0
-        last_loss_exit_dt: Optional[datetime] = None
-        gold_reset_dt: Optional[datetime] = None
-        if getattr(self, "gold_pause_reset_at", None):
-            try:
-                gold_reset_dt = datetime.fromisoformat(self.gold_pause_reset_at)
-            except Exception:
-                pass
-
-        for t in reversed(today_gold_trades):
-            ex_dt = self._parse_trade_exit_dt(t, now)
-            if gold_reset_dt and ex_dt <= gold_reset_dt:
-                break
-            net_val = float(t.get("net", t.get("net_pnl", 0.0)))
-            if net_val <= 0:
-                consecutive_losses += 1
-                if last_loss_exit_dt is None:
-                    last_loss_exit_dt = ex_dt
-            else:
-                break
-
-        if consecutive_losses > 0 and getattr(self, "last_gold_exit_time", None) and isinstance(self.last_gold_exit_time, datetime):
-            if last_loss_exit_dt is None or self.last_gold_exit_time > last_loss_exit_dt:
-                last_loss_exit_dt = self.last_gold_exit_time
-
-        streak_stop = getattr(self, "gold_loss_streak_stop", 3)
-        if consecutive_losses >= streak_stop:
-            return False, f"🛑 Gold trading stopped for today: {consecutive_losses} consecutive losses reached", {
-                "dynamic_enabled": True,
-                "allowed": False,
-                "day_profitable": day_profitable,
-                "today_gold_net": today_gold_net,
-                "today_gold_count": gold_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": True,
-                "status_label": f"STOPPED TODAY ({consecutive_losses} Losses)",
-                "status_message": f"Capital protection: stopped for the day after {consecutive_losses} consecutive losses"
-            }
-
-        streak_pause = getattr(self, "gold_loss_streak_pause", 2)
-        pause_hours = getattr(self, "gold_pause_hours", 2.0)
-        if consecutive_losses >= streak_pause:
-            pause_mins = pause_hours * 60.0
-            elapsed_mins = 0.0
-            if last_loss_exit_dt:
-                elapsed_mins = max(0.0, (now - last_loss_exit_dt).total_seconds() / 60.0)
-
-            if elapsed_mins < pause_mins:
-                rem_mins = round(pause_mins - elapsed_mins, 1)
-                pause_until_dt = (last_loss_exit_dt or now) + timedelta(minutes=pause_mins)
-                pause_until_str = pause_until_dt.strftime("%H:%M")
-                return False, f"⏸️ Gold trading paused: {consecutive_losses} consecutive losses. Paused until {pause_until_str} ({rem_mins}m left)", {
-                    "dynamic_enabled": True,
-                    "allowed": False,
-                    "day_profitable": day_profitable,
-                    "today_gold_net": today_gold_net,
-                    "today_gold_count": gold_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": True,
-                    "pause_remaining_minutes": rem_mins,
-                    "pause_until": pause_until_str,
-                    "is_stopped_for_day": False,
-                    "status_label": f"PAUSED ({int(rem_mins)}m left | {pause_until_str})",
-                    "status_message": f"In {pause_hours}h cooling pause after {consecutive_losses} consecutive losses. Resumes at {pause_until_str} IST"
-                }
-            else:
-                return True, f"Allowed: Cooling pause of {pause_hours}h completed. Trying trade #{consecutive_losses + 1}", {
-                    "dynamic_enabled": True,
-                    "allowed": True,
-                    "day_profitable": day_profitable,
-                    "today_gold_net": today_gold_net,
-                    "today_gold_count": gold_cnt,
-                    "consecutive_losses": consecutive_losses,
-                    "is_paused": False,
-                    "pause_remaining_minutes": 0.0,
-                    "is_stopped_for_day": False,
-                    "status_label": "RESUMED (Trying Trade #3)",
-                    "status_message": "Cooling pause completed after 2 losses; permitted to try trade #3"
-                }
-
-        if day_profitable:
-            return True, f"Allowed: Day is profitable (+₹{today_gold_net:,.2f}) - Unlimited gold trades", {
-                "dynamic_enabled": True,
-                "allowed": True,
-                "day_profitable": True,
-                "today_gold_net": today_gold_net,
-                "today_gold_count": gold_cnt,
-                "consecutive_losses": consecutive_losses,
-                "is_paused": False,
-                "pause_remaining_minutes": 0.0,
-                "is_stopped_for_day": False,
-                "status_label": f"UNLIMITED (+₹{today_gold_net:,.0f} 🟢)",
-                "status_message": "Day is profitable. Unlimited gold trades permitted."
-            }
-
-        return True, f"Allowed: Dynamic gold active ({consecutive_losses} loss streak, P&L: ₹{today_gold_net:,.2f})", {
-            "dynamic_enabled": True,
-            "allowed": True,
-            "day_profitable": False,
-            "today_gold_net": today_gold_net,
-            "today_gold_count": gold_cnt,
-            "consecutive_losses": consecutive_losses,
-            "is_paused": False,
-            "pause_remaining_minutes": 0.0,
-            "is_stopped_for_day": False,
-            "status_label": f"DYNAMIC ({gold_cnt} trades | ₹{today_gold_net:,.0f})",
-            "status_message": "Active dynamic gold trading"
-        }
+        """Delegates to SSOT check_segment_dynamic_trade_allowed('gold')."""
+        from trading_engine.core.trading_rules import check_segment_dynamic_trade_allowed
+        return check_segment_dynamic_trade_allowed(self, "gold", now=now, today_str=today_str)
 
     def sync_broker_data(self, force: bool = False) -> Dict[str, Any]:
         """
@@ -4962,27 +4756,12 @@ class LiveTradeDaemon:
 
     @staticmethod
     def is_market_open(segment: str = "NSE Cash") -> bool:
-        """
-        Determines whether the market is RUNNING or CLOSED for the specified segment in IST.
-        - MCX Commodity (CRUDEOIL, NATURALGAS): Mon-Fri 09:00 - 23:30 IST.
-        - NSE Cash / NSE Futures / BSE Cash: Mon-Fri 09:15 - 15:30 IST.
-        - Weekends: Closed (Always gray).
-        """
-        try:
-            from zoneinfo import ZoneInfo
-            now = datetime.now(ZoneInfo("Asia/Kolkata"))
-        except Exception:
-            tz = timezone(timedelta(hours=5, minutes=30))
-            now = datetime.now(tz)
-
-        t = now.time()
-        s = (segment or "").lower()
-        if "mcx" in s or "commodity" in s or "crude" in s or "natural" in s:
-            return dt_time(9, 0) <= t <= dt_time(23, 30)
-        return dt_time(9, 15) <= t <= dt_time(15, 30)
+        """Single-source-of-truth market open check (IST holidays, weekends & session hours)."""
+        from trading_engine.core.trading_calendar import is_market_open as _cal_is_market_open
+        return _cal_is_market_open(segment=segment)
 
     def get_indices_list(self) -> List[Dict[str, Any]]:
-        """Returns list of indices enriched with real-time market segment running/closed status."""
+        """Returns list of indices enriched with live SSOT market & execution gate status."""
         if not hasattr(self, "indices"):
             return []
         enriched = []
@@ -4993,6 +4772,10 @@ class LiveTradeDaemon:
             item["market_status"] = "RUNNING" if is_open else "CLOSED"
             item["is_open"] = is_open
             item["status_color"] = "green" if is_open else "gray"
+            gate = self.get_execution_gate_status(key)
+            item["gate_status"] = gate.get("status")
+            item["gate_ready"] = gate.get("ready")
+            item["gate_message"] = gate.get("message")
             enriched.append(item)
         return enriched
 
@@ -5232,6 +5015,7 @@ class LiveTradeDaemon:
                 "gold_capital": round(self.gold_capital, 2),
                 "gold_initial_capital": round(self.gold_initial_capital, 2),
                 "equity_trading_enabled": bool(self.equity_trading_enabled),
+                "enabled_indices": list(getattr(self, "enabled_indices", ["NIFTY", "SENSEX"])),
                 "commodity_trading_enabled": bool(self.commodity_trading_enabled),
                 "gold_trading_enabled": bool(self.gold_trading_enabled),
                 "max_trades_per_day": self.max_trades_per_day,

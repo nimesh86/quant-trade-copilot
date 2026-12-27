@@ -80,8 +80,9 @@ async def run_quant_backtest(payload: Dict[str, Any] = Body(...)) -> Dict[str, A
     strategy = strat or "Adaptive Trend Pro"
     strat_lower = strategy.lower()
     default_sizing = (
-        "cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
-        else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower or "auto" in strat_lower) else "conservative")
+        "cap_95pct" if ("lt65" in strat_lower or "lintree" in strat_lower)
+        else ("cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
+              else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower or "auto" in strat_lower) else "conservative"))
     )
 
     raw_max_trades = payload.get("maxTradesPerDay")

@@ -14,7 +14,8 @@ Validated Model: xgboost_optvix_sf_NIFTY_cfg2_till20260630.joblib
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -29,13 +30,120 @@ CFG2_BARRIERS: Dict[str, float] = {
     "s_clip_max": 65.0,
 }
 
+ACTIVE_CB_BARRIERS: Dict[str, float] = {
+    "horizon": 60,
+    "t_mult": 3.5,
+    "s_mult": 2.0,
+    "t_clip_min": 30.0,
+    "t_clip_max": 90.0,
+    "s_clip_min": 18.0,
+    "s_clip_max": 55.0,
+}
+
+PUREDIR_V3_BARRIERS: Dict[str, float] = {
+    "horizon": 120,
+    "t_mult": 5.0,
+    "s_mult": 2.5,
+    "t_clip_min": 45.0,
+    "t_clip_max": 140.0,
+    "s_clip_min": 22.0,
+    "s_clip_max": 75.0,
+}
+
+MODEL_PROFILES: Dict[str, Dict] = {
+    "cfg2": {
+        "display_name": "Opt+VIX Scale-Free CFG2",
+        "barriers": CFG2_BARRIERS,
+        "default_threshold": 0.42,
+        "default_margin": 0.05,
+        "model_type": "xgboost",
+        "skip_expiry": False,
+        "enforce_horizon": False,
+        "warmup_days": 15,
+    },
+    "active_cb": {
+        "display_name": "Opt+VIX Active CatBoost",
+        "barriers": ACTIVE_CB_BARRIERS,
+        "default_threshold": 0.42,
+        "default_margin": 0.04,
+        "model_type": "catboost",
+        "skip_expiry": False,
+        "enforce_horizon": False,
+        "warmup_days": 15,
+    },
+    "puredir_v3": {
+        "display_name": "Opt+VIX PureDir V3 (5-Seed)",
+        "barriers": PUREDIR_V3_BARRIERS,
+        "default_threshold": 0.63,
+        "default_margin": 0.0,
+        "model_type": "puredir_v3_ensemble",
+        "skip_expiry": True,
+        "enforce_horizon": True,
+        "warmup_days": 45,
+    },
+    "lt65_35": {
+        "display_name": "Opt+VIX LT65/35 (Linear+Tree)",
+        "barriers": PUREDIR_V3_BARRIERS,
+        "default_threshold": 0.65,
+        "default_margin": 0.0,
+        "default_sizing_mode": "cap_95pct",
+        "default_max_lots": 100,
+        "model_type": "lt65_35_ensemble",
+        "skip_expiry": True,
+        "enforce_horizon": True,
+        "warmup_days": 45,
+    },
+}
+
+
+def resolve_optvix_profile(strategy_str: Optional[str]) -> str:
+    """Single-source-of-truth profile resolver for Backtest, Paper, and Live."""
+    s = str(strategy_str or "").strip().lower()
+    if "puredir" in s or "pure_dir" in s or "v3" in s:
+        return "puredir_v3"
+    if "active" in s or "catboost" in s or "cb" in s:
+        return "active_cb"
+    if "cfg2" in s:
+        return "cfg2"
+    return "lt65_35"
+
+
+def get_profile_sizing_defaults(strategy_name: Optional[str]) -> Tuple[str, int]:
+    """Single-source-of-truth (sizing_mode, max_lots) defaults shared by Backtest, Paper, and Live."""
+    prof = MODEL_PROFILES.get(resolve_optvix_profile(strategy_name), MODEL_PROFILES["lt65_35"])
+    return (
+        str(prof.get("default_sizing_mode", DEFAULT_SIZING_MODE)),
+        int(prof.get("default_max_lots", DEFAULT_MAX_LOTS)),
+    )
+
+
+def parse_cap_pct_sizing_mode(sizing_mode: Optional[str]) -> Optional[float]:
+    """Parses cap_XXpct (e.g. cap_50pct, cap_85pct, cap_95pct, cap_100pct) into a cash fraction in [0.05, 1.0]."""
+    import re
+    s = str(sizing_mode or "").strip().lower()
+    m = re.fullmatch(r"cap_(\d{1,3})pct", s)
+    if not m:
+        return None
+    pct = int(m.group(1))
+    if pct <= 0 or pct > 100:
+        return None
+    return max(0.05, min(1.0, pct / 100.0))
+
 # Explicitly disabled per user requirement
 TRAILING_SL_ENABLED: bool = False
 DEFAULT_THRESHOLD: float = 0.42
 DEFAULT_MARGIN: float = 0.05
 DEFAULT_COOLDOWN_BARS: int = 5
+DEFAULT_SIZING_MODE: str = "cap_50pct"
+DEFAULT_MAX_LOTS: int = 50
 NIFTY_LOT_SIZE: int = 65
 NSE_FREEZE_LOTS: int = 27  # 27 * 65 = 1,755 qty per slice
+
+
+def is_optvix_strategy_name(strategy_name: Optional[str]) -> bool:
+    """Return True when strategy name refers to an Opt+VIX SF strategy/profile."""
+    s = str(strategy_name or "").strip().lower()
+    return ("optvix" in s) or ("opt_vix" in s) or ("opt+vix" in s)
 
 SPOT_SF_FEATURES: List[str] = [
     "rsi", "vwap_dist", "bollinger_width", "volume_ratio",
@@ -63,6 +171,223 @@ OPT_SF_FEATURES: List[str] = [
 ]
 
 ALL_OPTVIX_SF_FEATURES: List[str] = SPOT_SF_FEATURES + OPT_SF_FEATURES
+
+PUREDIR_V3_FEATURES: List[str] = [
+    # Oscillators & directional trend (no clock duplicates, no day_of_week!)
+    "rsi", "rsi_5m", "rsi_15m", "rsi_slope_5", "rsi_5m_slope_5",
+    "stoch_rsi_k", "williams_r", "cci", "mfi",
+    "adx", "di_diff", "di_plus", "di_minus",
+    "macd_hist_pct", "weekly_trend_slope", "bollinger_pct", "bollinger_width",
+    # ATR-normalized momentum & intraday structure
+    "close_ema20_atr", "close_ema50_atr", "close_ema150_atr",
+    "ema9_20_atr", "ema20_50_atr",
+    "ret_5m_atr", "ret_15m_atr", "ret_30m_atr", "ret_60m_atr",
+    "dist_cdo_atr", "intraday_pos", "dist_day_high_atr", "dist_day_low_atr", "day_range_atr",
+    "dist_pdh_atr", "dist_pdl_atr", "dist_pdc_atr", "opening_gap_atr",
+    "vwap_dist_atr",
+    # Volatility regime (drift-free rolling z-scores)
+    "atr_ratio_1m_5m", "vol_regime", "atr_pct_z20d", "vix_z20d", "vix_rel_60m",
+    "vix_chg_5m", "vix_chg_15m", "vix_spot_div_15m",
+    # Option chain (z-scored & ATR-normalized, no duplicate oi_imbalance!)
+    "pcr_oi_z5d", "pcr_oi_z20d", "pcr_vol_z5d", "vol_imbalance",
+    "pcr_oi_chg_5m", "pcr_oi_chg_15m", "pcr_vol_chg_5m", "pcr_spot_div_15m",
+    "ce_oi_chg_15m_pct", "pe_oi_chg_15m_pct",
+    "call_wall_dist_atr", "put_wall_dist_atr", "wall_skew_atr",
+    "straddle_pct_z5d", "straddle_pct_z20d", "straddle_chg_5m", "straddle_chg_15m", "straddle_crush_15m",
+    "atm_ce_vol_to_oi", "atm_pe_vol_to_oi",
+    "days_to_expiry", "is_expiry",
+    # Micro candle shape & volume
+    "candle_body_pct", "upper_shadow_pct", "lower_shadow_pct", "volume_ratio",
+    # Multi-day ADR swing & session efficiency features
+    "ret_1d_adr", "ret_3d_adr", "ret_5d_adr", "ret_10d_adr",
+    "range_consumed_adr", "dist_cdo_adr",
+    "eff_ratio_30", "eff_ratio_60",
+    "ema60_240_atr", "ema60_slope_15", "pos_5d_range",
+]
+
+
+class PureDirV3Ensemble:
+    """Plug-and-play 5-seed CatBoost + XGBoost binary directional ensemble.
+
+    Exposes predict_proba(X) returning shape (N, 3): [0.0, p_call, 1 - p_call]
+    so it slots seamlessly into make_3class_signals(..., threshold=0.63, margin=0.0).
+    """
+
+    def __init__(self, bundle_dir):
+        import json
+        from pathlib import Path
+        import joblib
+        from catboost import CatBoostClassifier
+
+        bdir = Path(bundle_dir)
+        self.manifest = json.loads((bdir / "manifest.json").read_text())
+        self.cb_weight = float(self.manifest.get("cb_weight", 0.55))
+        self.xgb_weight = float(self.manifest.get("xgb_weight", 0.45))
+        self.features = list(self.manifest.get("features", PUREDIR_V3_FEATURES))
+        self.cb_models = []
+        for fn in self.manifest["cb_models"]:
+            m = CatBoostClassifier()
+            m.load_model(str(bdir / fn))
+            self.cb_models.append(m)
+        self.xgb_models = [joblib.load(bdir / fn) for fn in self.manifest["xgb_models"]]
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        Xf = X[self.features]
+        p_cb = np.mean([m.predict_proba(Xf)[:, 1] for m in self.cb_models], axis=0)
+        p_xgb = np.mean([m.predict_proba(Xf)[:, 1] for m in self.xgb_models], axis=0)
+        p_call = np.clip(self.cb_weight * p_cb + self.xgb_weight * p_xgb, 0.0, 1.0)
+        p_put = 1.0 - p_call
+        out = np.zeros((len(Xf), 3), dtype=float)
+        out[:, 1] = p_call
+        out[:, 2] = p_put
+        return out
+
+
+class PureDirLT6535Ensemble:
+    """Blends 65% PureDirV3Ensemble (5-seed CB+XGB) + 35% LogisticRegression(C=0.05) on identical 81 features.
+
+    Exposes predict_proba(X) returning shape (N, 3): [0.0, p_call, 1 - p_call]
+    for seamless SSOT parity across Backtest, Paper, and Live.
+    """
+
+    def __init__(self, bundle_dir):
+        import json
+        from pathlib import Path
+        import joblib
+
+        bdir = Path(bundle_dir)
+        self.tree = PureDirV3Ensemble(bdir)
+        mpath = bdir / "manifest_lt65_35.json"
+        self.manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
+        self.tree_weight = float(self.manifest.get("tree_weight", 0.65))
+        self.lr_weight = float(self.manifest.get("lr_weight", 0.35))
+        self.features = list(self.manifest.get("features", PUREDIR_V3_FEATURES))
+        lr_name = str(self.manifest.get("lr_model", "lr_v3_81.joblib"))
+        self.lr_model = joblib.load(bdir / lr_name)
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        Xf = X[self.features].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        p_tree = self.tree.predict_proba(Xf)[:, 1]
+        p_lr = self.lr_model.predict_proba(Xf.to_numpy(dtype=float))[:, 1]
+        p_call = np.clip(self.tree_weight * p_tree + self.lr_weight * p_lr, 0.0, 1.0)
+        out = np.zeros((len(Xf), 3), dtype=float)
+        out[:, 1] = p_call
+        out[:, 2] = 1.0 - p_call
+        return out
+
+
+def compute_puredir_v3_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute all 81 strictly causal drift-free PureDir V3 features (SSOT)."""
+    d = compute_optvix_sf_features(df)
+    eps = 1e-6
+    close = d["close"].astype(float)
+    high = d["high"].astype(float)
+    low = d["low"].astype(float)
+    open_p = d["open"].astype(float)
+    atr5 = d["atr_5m"].astype(float).clip(lower=1.0)
+    tdate = d["tdate"]
+
+    # Causal rolling z-scores (5d ~ 1875 1m bars, 20d ~ 7500 1m bars)
+    for col, win, name in (
+        ("pcr_oi", 1875, "pcr_oi_z5d"),
+        ("pcr_oi", 7500, "pcr_oi_z20d"),
+        ("pcr_vol", 1875, "pcr_vol_z5d"),
+        ("straddle_pct", 1875, "straddle_pct_z5d"),
+        ("straddle_pct", 7500, "straddle_pct_z20d"),
+        ("vix_close", 7500, "vix_z20d"),
+        ("atr_pct", 7500, "atr_pct_z20d"),
+    ):
+        rm = d[col].rolling(win, min_periods=200).mean()
+        rs = d[col].rolling(win, min_periods=200).std().replace(0, np.nan)
+        d[name] = ((d[col] - rm) / (rs + eps)).clip(-4.0, 4.0).fillna(0.0)
+
+    # ATR-normalized trend & momentum
+    ema9 = close.ewm(span=9, adjust=False).mean()
+    ema20 = close.ewm(span=20, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+    ema150 = close.ewm(span=150, adjust=False).mean()
+
+    d["close_ema20_atr"] = ((close - ema20) / atr5).clip(-10, 10)
+    d["close_ema50_atr"] = ((close - ema50) / atr5).clip(-15, 15)
+    d["close_ema150_atr"] = ((close - ema150) / atr5).clip(-20, 20)
+    d["ema9_20_atr"] = ((ema9 - ema20) / atr5).clip(-8, 8)
+    d["ema20_50_atr"] = ((ema20 - ema50) / atr5).clip(-10, 10)
+
+    for k in (5, 15, 30, 60):
+        d[f"ret_{k}m_atr"] = ((close - close.shift(k)) / atr5).clip(-15, 15).fillna(0.0)
+
+    # Intraday structure (causal)
+    day_open = open_p.groupby(tdate).transform("first")
+    day_high = high.groupby(tdate).cummax()
+    day_low = low.groupby(tdate).cummin()
+    day_rng = (day_high - day_low).replace(0, np.nan)
+
+    d["dist_cdo_atr"] = ((close - day_open) / atr5).clip(-20, 20).fillna(0.0)
+    d["intraday_pos"] = ((close - day_low) / (day_rng + eps)).clip(0, 1).fillna(0.5)
+    d["dist_day_high_atr"] = ((close - day_high) / atr5).clip(-20, 0).fillna(0.0)
+    d["dist_day_low_atr"] = ((close - day_low) / atr5).clip(0, 20).fillna(0.0)
+    d["day_range_atr"] = ((day_high - day_low) / atr5).clip(0, 30).fillna(0.0)
+
+    # Previous day levels (causal daily shift(1))
+    daily = d.groupby(tdate).agg(pd_h=("high", "max"), pd_l=("low", "min"), pd_c=("close", "last")).shift(1)
+    pd_h = tdate.map(daily["pd_h"])
+    pd_l = tdate.map(daily["pd_l"])
+    pd_c = tdate.map(daily["pd_c"])
+    d["dist_pdh_atr"] = ((close - pd_h) / atr5).clip(-25, 25).fillna(0.0)
+    d["dist_pdl_atr"] = ((close - pd_l) / atr5).clip(-25, 25).fillna(0.0)
+    d["dist_pdc_atr"] = ((close - pd_c) / atr5).clip(-25, 25).fillna(0.0)
+    d["opening_gap_atr"] = ((day_open - pd_c) / atr5).clip(-20, 20).fillna(0.0)
+
+    # VWAP distance in ATR units
+    hlc3 = (high + low + close) / 3.0
+    vol = d["volume"].astype(float).replace(0, 100.0)
+    vwap = (hlc3 * vol).groupby(tdate).cumsum() / vol.groupby(tdate).cumsum().replace(0, 1.0)
+    d["vwap_dist_atr"] = ((close - vwap) / atr5).clip(-15, 15).fillna(0.0)
+
+    # Option wall structure (ATR-normalized & drift-free)
+    d["call_wall_dist_atr"] = ((d["call_wall_strike"] - close) / atr5).clip(-30, 30).fillna(0.0)
+    d["put_wall_dist_atr"] = ((close - d["put_wall_strike"]) / atr5).clip(-30, 30).fillna(0.0)
+    d["wall_skew_atr"] = d["call_wall_dist_atr"] - d["put_wall_dist_atr"]
+    d["is_expiry"] = (d["days_to_expiry"] == 0).astype(int)
+
+    # Option-flow vs spot-price divergence (causal)
+    spot_ret15 = d.groupby(tdate)["close"].pct_change(15) * 100.0
+    d["pcr_spot_div_15m"] = (d["pcr_oi_chg_15m"] - spot_ret15 * 0.1).clip(-2, 2).fillna(0.0)
+    d["straddle_crush_15m"] = (d["straddle_chg_15m"] / (spot_ret15.abs() + 0.05)).clip(-5, 5).fillna(0.0)
+    d["vix_spot_div_15m"] = (d["vix_chg_15m"] + spot_ret15 * 0.05).clip(-1, 1).fillna(0.0)
+
+    # Directional ADX & RSI slopes
+    d["di_diff"] = d["di_plus"] - d["di_minus"]
+    d["rsi_slope_5"] = d.groupby(tdate)["rsi"].diff(5).fillna(0.0)
+    d["rsi_5m_slope_5"] = d.groupby(tdate)["rsi_5m"].diff(5).fillna(0.0)
+
+    # Multi-day ADR swing & session efficiency features
+    daily_c = d.groupby(tdate)["close"].last()
+    daily_tr = (d.groupby(tdate)["high"].max() - d.groupby(tdate)["low"].min()).rolling(10, min_periods=2).mean()
+    adr10 = tdate.map(daily_tr.shift(1)).fillna(150.0).clip(lower=30.0)
+    for nd in (1, 3, 5, 10):
+        prev_c = tdate.map(daily_c.shift(nd))
+        d[f"ret_{nd}d_adr"] = ((close - prev_c) / adr10).clip(-8, 8).fillna(0.0)
+    d["range_consumed_adr"] = ((day_high - day_low) / adr10).clip(0, 4).fillna(0.0)
+    d["dist_cdo_adr"] = ((close - day_open) / adr10).clip(-3, 3).fillna(0.0)
+
+    abs_chg = close.diff().abs()
+    for w in (30, 60):
+        net_chg = (close - close.shift(w)).abs()
+        tot_chg = abs_chg.rolling(w, min_periods=5).sum().replace(0, np.nan)
+        d[f"eff_ratio_{w}"] = (net_chg / tot_chg).clip(0, 1).fillna(0.0)
+
+    ema60 = close.ewm(span=60, adjust=False).mean()
+    ema240 = close.ewm(span=240, adjust=False).mean()
+    d["ema60_240_atr"] = ((ema60 - ema240) / atr5).clip(-20, 20)
+    d["ema60_slope_15"] = ((ema60 - ema60.shift(15)) / atr5).clip(-10, 10).fillna(0.0)
+
+    rh5 = high.rolling(1875, min_periods=100).max()
+    rl5 = low.rolling(1875, min_periods=100).min()
+    d["pos_5d_range"] = ((close - rl5) / (rh5 - rl5 + eps)).clip(0, 1).fillna(0.5)
+
+    d[PUREDIR_V3_FEATURES] = d[PUREDIR_V3_FEATURES].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return d
 
 
 def _compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -253,18 +578,11 @@ def compute_optvix_sf_features(df: pd.DataFrame) -> pd.DataFrame:
     return data
 
 
-def compute_atr_barriers(atr_5m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def compute_atr_barriers(atr_5m: np.ndarray, profile: str = "cfg2") -> Tuple[np.ndarray, np.ndarray]:
     """Return validated fixed spot (target_pts, sl_pts) arrays — NO trailing SL."""
-    t_pts = np.clip(
-        CFG2_BARRIERS["t_mult"] * atr_5m,
-        CFG2_BARRIERS["t_clip_min"],
-        CFG2_BARRIERS["t_clip_max"],
-    )
-    s_pts = np.clip(
-        CFG2_BARRIERS["s_mult"] * atr_5m,
-        CFG2_BARRIERS["s_clip_min"],
-        CFG2_BARRIERS["s_clip_max"],
-    )
+    b = MODEL_PROFILES.get(profile, MODEL_PROFILES["cfg2"])["barriers"]
+    t_pts = np.clip(b["t_mult"] * atr_5m, b["t_clip_min"], b["t_clip_max"])
+    s_pts = np.clip(b["s_mult"] * atr_5m, b["s_clip_min"], b["s_clip_max"])
     return t_pts, s_pts
 
 
@@ -292,12 +610,17 @@ def evaluate_fixed_barrier_exit(
     dates: np.ndarray,
     hm: np.ndarray,
     eod_hhmm: str = "15:15",
+    max_hold_bars: int = 0,
 ) -> Tuple[int, str]:
-    """Strictly causal fixed SL/Target evaluation (conservative SL-first, NO trailing SL)."""
+    """Strictly causal fixed SL/Target evaluation (conservative SL-first, NO trailing SL).
+
+    When max_hold_bars > 0, enforces matching training horizon exit ('HORIZON').
+    """
     n = len(highs)
+    end_idx = min(n, entry_idx + 1 + max_hold_bars) if max_hold_bars > 0 else n
     exit_idx = entry_idx + 1
     reason = "EOD"
-    for j in range(entry_idx + 1, n):
+    for j in range(entry_idx + 1, end_idx):
         if dates[j] != dates[entry_idx]:
             exit_idx = j - 1
             reason = "EOD"
@@ -316,35 +639,63 @@ def evaluate_fixed_barrier_exit(
         if hm[j] >= eod_hhmm:
             return j, "TIME_EXIT"
         exit_idx = j
+    if max_hold_bars > 0 and exit_idx == entry_idx + max_hold_bars:
+        return exit_idx, "HORIZON"
     return exit_idx, reason
 
 
 def evaluate_optvix_sf_live_signal(
     merged_df: pd.DataFrame,
     model,
-    threshold: float = DEFAULT_THRESHOLD,
-    margin: float = DEFAULT_MARGIN,
+    profile: str = "lt65_35",
+    threshold: Optional[float] = None,
+    margin: Optional[float] = None,
+    depth_snapshot: Optional[Dict] = None,
 ) -> Dict:
     """Single-source-of-truth live/paper signal evaluator matching BacktestEngine identically.
 
-    Returns dict with keys:
-      action ('BUY_CE', 'BUY_PE', or 'HOLD'), direction ('CALL'/'PUT'/None),
-      sig (0/1/2), p_call, p_put, spot_price, target_pts, sl_pts,
-      spot_target, spot_sl, trailing_sl_enabled (always False), max_hold_minutes (90).
+    Optional `depth_snapshot` (live top-5 bid/ask order book) is logged for verification/audit
+    without diverging from the backtest signal contract.
     """
-    if merged_df.empty or model is None or len(merged_df) < 30:
-        return {"action": "HOLD", "sig": 0, "trailing_sl_enabled": TRAILING_SL_ENABLED}
+    prof = MODEL_PROFILES.get(profile, MODEL_PROFILES["cfg2"])
+    thr = float(threshold if threshold is not None else prof["default_threshold"])
+    mrg = float(margin if margin is not None else prof["default_margin"])
+    horizon_m = int(prof["barriers"]["horizon"])
+    skip_expiry = bool(prof.get("skip_expiry", False))
+    enforce_horizon = bool(prof.get("enforce_horizon", False))
 
-    feat_df = compute_optvix_sf_features(merged_df)
+    if merged_df.empty or model is None or len(merged_df) < 30:
+        return {"action": "HOLD", "sig": 0, "profile": profile, "trailing_sl_enabled": TRAILING_SL_ENABLED}
+
+    if profile in ("puredir_v3", "lt65_35"):
+        feat_df = compute_puredir_v3_features(merged_df)
+        feat_cols = PUREDIR_V3_FEATURES
+    else:
+        feat_df = compute_optvix_sf_features(merged_df)
+        feat_cols = ALL_OPTVIX_SF_FEATURES
+
     last_row = feat_df.iloc[-1:]
     if "pcr_oi" not in last_row or pd.isna(last_row["pcr_oi"].iloc[0]):
-        return {"action": "HOLD", "sig": 0, "trailing_sl_enabled": TRAILING_SL_ENABLED}
+        return {"action": "HOLD", "sig": 0, "profile": profile, "trailing_sl_enabled": TRAILING_SL_ENABLED}
 
-    probs = model.predict_proba(last_row[ALL_OPTVIX_SF_FEATURES])
-    sig = int(make_3class_signals(probs, threshold=threshold, margin=margin)[0])
+    if skip_expiry and int(last_row["days_to_expiry"].iloc[0]) == 0:
+        return {
+            "action": "HOLD",
+            "direction": None,
+            "sig": 0,
+            "profile": profile,
+            "strategy_name": prof["display_name"],
+            "reason": "SKIP_EXPIRY",
+            "trailing_sl_enabled": TRAILING_SL_ENABLED,
+            "enforce_horizon": enforce_horizon,
+            "max_hold_minutes": horizon_m,
+        }
+
+    probs = model.predict_proba(last_row[feat_cols])
+    sig = int(make_3class_signals(probs, threshold=thr, margin=mrg)[0])
     spot_px = float(last_row["close"].iloc[0])
     atr5 = float(last_row["atr_5m"].iloc[0])
-    t_arr, s_arr = compute_atr_barriers(np.array([atr5], dtype=float))
+    t_arr, s_arr = compute_atr_barriers(np.array([atr5], dtype=float), profile=profile)
     t_pts, s_pts = float(t_arr[0]), float(s_arr[0])
 
     if sig == 1:
@@ -361,6 +712,8 @@ def evaluate_optvix_sf_live_signal(
         "action": action,
         "direction": direction,
         "sig": sig,
+        "profile": profile,
+        "strategy_name": prof["display_name"],
         "p_call": round(float(probs[0, 1]), 4),
         "p_put": round(float(probs[0, 2]), 4),
         "spot_price": round(spot_px, 2),
@@ -369,7 +722,115 @@ def evaluate_optvix_sf_live_signal(
         "spot_target": round(spot_tgt, 2) if spot_tgt is not None else None,
         "spot_sl": round(spot_sl, 2) if spot_sl is not None else None,
         "trailing_sl_enabled": TRAILING_SL_ENABLED,
-        "max_hold_minutes": int(CFG2_BARRIERS["horizon"]),
-        "threshold": threshold,
-        "margin": margin,
+        "enforce_horizon": enforce_horizon,
+        "max_hold_minutes": horizon_m,
+        "cooldown_minutes": DEFAULT_COOLDOWN_BARS,
+        "threshold": thr,
+        "margin": mrg,
+        "depth_snapshot": depth_snapshot,
     }
+
+
+def evaluate_optvix_sf_live_exit(pos: Dict, spot_ltp: float, now: datetime) -> Optional[str]:
+    """Single-source-of-truth tick exit check for Opt+VIX SF positions.
+
+    Enforces fixed spot_sl / spot_target, optional horizon max-hold (PureDir V3),
+    and 15:15 IST EOD square-off. Trailing SL is strictly DISABLED.
+    """
+    hm = now.strftime("%H:%M")
+    if hm >= "15:15":
+        return "TIME_EXIT"
+
+    spot_sl = pos.get("spot_sl")
+    spot_tgt = pos.get("spot_target")
+    trend = str(pos.get("trend") or pos.get("direction") or "").upper()
+    is_call = trend in ("BULLISH", "CALL", "BUY_CE", "CE")
+
+    if is_call:
+        if spot_sl is not None and spot_ltp <= float(spot_sl):
+            return "SL"
+        if spot_tgt is not None and spot_ltp >= float(spot_tgt):
+            return "TARGET"
+    else:
+        if spot_sl is not None and spot_ltp >= float(spot_sl):
+            return "SL"
+        if spot_tgt is not None and spot_ltp <= float(spot_tgt):
+            return "TARGET"
+
+    if pos.get("enforce_horizon") and pos.get("max_hold_minutes") and pos.get("entry_time_iso"):
+        try:
+            entry_dt = datetime.fromisoformat(str(pos["entry_time_iso"]))
+            if (now - entry_dt).total_seconds() >= float(pos["max_hold_minutes"]) * 60.0:
+                return "HORIZON"
+        except Exception:
+            pass
+
+    return None
+
+
+def handle_optvix_sf_position_tick(daemon: Any, pos: Dict, symbol: str, ltp: float, now: datetime) -> None:
+    """Single-source-of-truth tick handler for open Opt+VIX SF positions (Paper & Live)."""
+    from datetime import timedelta
+
+    contract_sym = pos.get("contract", "")
+    pos_sym = pos.get("symbol", "")
+    if symbol in ("NIFTY", "NIFTY 50", "NIFTY50") or symbol == pos_sym:
+        pos["current_underlying"] = ltp
+        ex_reason = evaluate_optvix_sf_live_exit(pos, ltp, now)
+        if ex_reason:
+            cur_opt = float(pos.get("current_price") or pos["entry_price"])
+            daemon._close_active_trade(
+                reason=ex_reason,
+                exit_price=cur_opt,
+                exit_time=now,
+                opt_pts=round(cur_opt - pos["entry_price"], 2),
+                trade_to_close=pos,
+            )
+            daemon._optvix_cooldown_until = now + timedelta(minutes=DEFAULT_COOLDOWN_BARS)
+    elif (
+        symbol == contract_sym
+        or symbol.replace(" ", "").upper() == contract_sym.replace(" ", "").upper()
+        or symbol == pos.get("trading_symbol")
+    ):
+        pos["has_live_option_tick"] = True
+        pos["current_price"] = ltp
+        pts_opt = round(ltp - pos["entry_price"], 2)
+        pos["points_gained"] = pts_opt
+        pos["points"] = pts_opt
+        pos["unrealized_pnl"] = round(pts_opt * pos["units"], 2)
+
+
+def run_optvix_sf_signal_evaluation(daemon: Any, now: datetime, mode_label: str, on_signal) -> None:
+    """Single-source-of-truth Opt+VIX SF entry evaluator shared by Paper & Live daemons.
+
+    `on_signal(sig_res, p_dir, depth_snap)` executes the thin mode-specific open/recommend action.
+    """
+    import logging as _logging
+    _log = _logging.getLogger("optvix_sf_core")
+    eq_strat = str(getattr(daemon, "equity_strategy", "") or "").lower()
+    if "NIFTY" not in getattr(daemon, "enabled_indices", ["NIFTY", "SENSEX"]):
+        return
+    try:
+        cd_until = getattr(daemon, "_optvix_cooldown_until", None)
+        if cd_until is not None and now < cd_until:
+            return
+        from trading_engine.backtest_engine.optvix_sf_engine import _load_model, _load_spot_and_options_from_db
+        hm_now = now.strftime("%H:%M")
+        if "09:20" <= hm_now <= "15:00":
+            profile = resolve_optvix_profile(eq_strat)
+            warmup_days = int(MODEL_PROFILES[profile].get("warmup_days", 15))
+            today_s = now.strftime("%Y-%m-%d")
+            merged_df, _ = _load_spot_and_options_from_db(today_s, today_s, warmup_days=warmup_days)
+            depth_snap = getattr(daemon, "latest_depth", None)
+            sig_res = evaluate_optvix_sf_live_signal(
+                merged_df, _load_model(profile=profile), profile=profile, depth_snapshot=depth_snap
+            )
+            if sig_res.get("sig", 0) in (1, 2):
+                p_dir = sig_res["p_call"] if sig_res["sig"] == 1 else sig_res["p_put"]
+                _log.info(
+                    f"🧪 [OPTVIX-SF {mode_label} SIGNAL | {profile}] {sig_res['direction']} | Spot: {sig_res['spot_price']:.2f} | "
+                    f"P={p_dir:.3f} | T={sig_res['target_pts']} SL={sig_res['sl_pts']} | Trail=OFF"
+                )
+                on_signal(sig_res, p_dir, depth_snap)
+    except Exception as e:
+        _log.warning(f"Opt+VIX-SF {mode_label} evaluation error: {e}")

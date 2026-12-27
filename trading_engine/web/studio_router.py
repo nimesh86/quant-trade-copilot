@@ -503,8 +503,9 @@ async def run_backtest_endpoint(payload: Dict[str, Any] = Body(...)):
     strat = payload.get("strategy") or payload.get("indicator") or "Adaptive Trend Pro"
     strat_lower = strat.lower()
     default_sizing = (
-        "cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
-        else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower) else "conservative")
+        "cap_95pct" if ("lt65" in strat_lower or "lintree" in strat_lower)
+        else ("cap_50pct" if ("optvix" in strat_lower or "opt_vix" in strat_lower)
+              else ("compounding_7pct" if ("xgboost" in strat_lower or "ai_trader" in strat_lower or "78l" in strat_lower or "macro" in strat_lower) else "conservative"))
     )
 
     raw_max_trades = payload.get("maxTradesPerDay")

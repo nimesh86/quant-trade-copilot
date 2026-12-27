@@ -9582,7 +9582,10 @@
               style="width: 100%; background: #131722; border: 1px solid rgba(0, 229, 255, 0.35); border-radius: 4px; padding: 0 8px; height: 26px; font-family: 'Outfit', sans-serif; font-weight: 700; color: #00e5ff; font-size: 11px; cursor: pointer;"
               onchange="onIndicatorSelectionChange(this)"
               title="Select exact strategy shared across Backtest, Paper &amp; Live">
-              <option value="optvix_sf_cfg2" selected>🧪 Opt+VIX SF CFG2 (No Trail)</option>
+              <option value="optvix_lt65_35" selected>🚀 Opt+VIX LT65/35 (Linear+Tree, 0.65, 120m)</option>
+              <option value="optvix_puredir_v3">🏆 Opt+VIX PureDir V3 (5-Seed, SkipExp, 120m)</option>
+              <option value="optvix_sf_cfg2">🧪 Opt+VIX SF CFG2 (No Trail)</option>
+              <option value="optvix_sf_active_cb">⚡ Opt+VIX Active CatBoost (No Trail)</option>
               <option value="dual_xgboost_macro">🤖 Dual XGBoost + Macro v2.0</option>
               <option value="adaptive_trend_pro">Adaptive Trend Pro</option>
               <option value="bss_pro_v5">BSS Pro v5</option>
@@ -9969,11 +9972,6 @@
             </div>
 
             <div class="terminal-actions">
-              <button type="button" class="btn-terminal-action" id="paper-btn-reset-pause"
-                onclick="resetPaperPause('all')" title="Reset Dynamic Cooling Pause & Loss Streak Immediately"
-                style="display:none; background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.4); color: #fbbf24;">
-                <span>⚡</span> Reset
-              </button>
               <button type="button" class="btn-terminal-action" onclick="resetPaperLedger()"
                 title="Reset Paper Portfolio">
                 <span>🔄</span> Reset
@@ -10169,11 +10167,6 @@
             </div>
 
             <div class="terminal-actions">
-              <button type="button" class="btn-terminal-action" id="btn-live-reset-pause"
-                onclick="resetLivePause('all')" title="Reset Dynamic Cooling Pause & Loss Streak Immediately"
-                style="display:none; background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.4); color: #fbbf24;">
-                <span>⚡</span> Reset
-              </button>
               <button type="button" class="btn-terminal-action btn-icon-only" id="btn-live-sync-broker"
                 onclick="syncLiveBrokerData()" title="Refresh Broker" aria-label="Refresh Broker Data">
                 <span>🔄</span>
@@ -10939,14 +10932,38 @@
                 <label class="cfg-label" for="cfg-paper-strategy">Index Trading Strategy <span
                     style="font-size:0.62rem; color:#38bdf8; background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.3); border-radius:3px; padding:1px 5px; font-weight:700; margin-left:6px;">v2.0</span></label>
                 <select id="cfg-paper-strategy" class="cfg-select">
-                  <option value="dual_xgboost_macro" selected>🤖 Dual XGBoost + Macro v2.0 (Trend-Aligned Pro)</option>
+                  <option value="optvix_lt65_35" selected>🚀 Opt+VIX LT65/35 (Linear+Tree, 0.65, 5x/2.5x, 120m)</option>
+                  <option value="optvix_puredir_v3">🏆 Opt+VIX PureDir V3 (5-Seed, SkipExp, 5x/2.5x, 120m)</option>
+                  <option value="optvix_sf_active_cb">⚡ Opt+VIX Active CatBoost (3.5x/2.0x, No Trail)</option>
                   <option value="optvix_sf_cfg2">🧪 Opt+VIX Scale-Free CFG2 (ATR 4.5x/2.25x, No Trail)</option>
+                  <option value="dual_xgboost_macro">🤖 Dual XGBoost + Macro v2.0 (Trend-Aligned Pro)</option>
                   <option value="adaptive_trend_pro">Adaptive Trend Pro (Trend-Following Multi-Factor)</option>
                   <option value="bss_pro_v5">BSS Pro Scalper v5 (Golden Mean Reversion)</option>
                   <option value="bss_pro_v6">BSS Pro Scalper v6 (Active Strategy Candidate)</option>
                   <option value="algoalpha_breakout">Smart Money Breakout Channels [AlgoAlpha]</option>
                   <option value="supertrend_cloud">Supertrend Cloud & Dynamic ATR Trailing</option>
                 </select>
+              </div>
+              <div class="cfg-field" id="cfg-individual-indices-wrap">
+                <label class="cfg-label">Individual Indexes (Enable / Disable)</label>
+                <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 10px; background: rgba(15,23,42,0.55); border: 1px solid rgba(148,163,184,0.18); border-radius: 6px;">
+                  <label style="display:flex; align-items:center; gap:7px; font-size:0.76rem; color:#e2e8f0; cursor:pointer;">
+                    <input type="checkbox" class="cfg-index-sym-chk" value="NIFTY" checked /> <span><strong>NIFTY</strong> <small style="color:#64748b;">(NSE)</small></span>
+                  </label>
+                  <label style="display:flex; align-items:center; gap:7px; font-size:0.76rem; color:#e2e8f0; cursor:pointer;">
+                    <input type="checkbox" class="cfg-index-sym-chk" value="BANKNIFTY" /> <span><strong>BANKNIFTY</strong> <small style="color:#64748b;">(NSE)</small></span>
+                  </label>
+                  <label style="display:flex; align-items:center; gap:7px; font-size:0.76rem; color:#e2e8f0; cursor:pointer;">
+                    <input type="checkbox" class="cfg-index-sym-chk" value="FINNIFTY" /> <span><strong>FINNIFTY</strong> <small style="color:#64748b;">(NSE)</small></span>
+                  </label>
+                  <label style="display:flex; align-items:center; gap:7px; font-size:0.76rem; color:#e2e8f0; cursor:pointer;">
+                    <input type="checkbox" class="cfg-index-sym-chk" value="MIDCPNIFTY" /> <span><strong>MIDCPNIFTY</strong> <small style="color:#64748b;">(NSE)</small></span>
+                  </label>
+                  <label style="display:flex; align-items:center; gap:7px; font-size:0.76rem; color:#e2e8f0; cursor:pointer;">
+                    <input type="checkbox" class="cfg-index-sym-chk" value="SENSEX" checked /> <span><strong>SENSEX</strong> <small style="color:#64748b;">(BSE)</small></span>
+                  </label>
+                </div>
+                <span class="cfg-hint">Disabled indexes are hidden from Paper Trade &amp; Live Trade and will not generate trades.</span>
               </div>
             </div>
 
@@ -11101,8 +11118,7 @@
                 <span style="font-size: 1.3rem;">🛡️</span>
                 <div>
                   <h3>Risk Controls & Safeguards</h3>
-                  <p>Statutory lot ceilings, order slice throttling, automated intraday liquidation & loss streak pauses
-                  </p>
+                  <p>Statutory lot ceilings, order slice throttling &amp; automated intraday liquidation</p>
                 </div>
               </div>
             </div>
@@ -11154,28 +11170,15 @@
 
             <!-- System Risk Budgeting -->
             <div class="cfg-field">
-              <label class="cfg-label">System-Wide Loss Streak Safeguards</label>
-              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px;">
+              <label class="cfg-label">Risk Budgeting</label>
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;">
                 <div>
                   <span class="cfg-sublabel">Risk per Trade (% Capital)</span>
                   <input type="number" id="cfg-paper-risk" class="cfg-input" value="7.0" min="1.0" max="25.0"
                     step="0.5" />
                 </div>
-                <div>
-                  <span class="cfg-sublabel">Max Consecutive Losses</span>
-                  <input type="number" id="cfg-paper-consec" class="cfg-input" value="2" min="1" max="5" />
-                </div>
-                <div>
-                  <span class="cfg-sublabel">2-Loss Blocking Period (Mins)</span>
-                  <input type="number" id="cfg-risk-block-mins" class="cfg-input" value="120" min="15" max="360" step="15"
-                    onchange="const h=(this.value/60).toFixed(1); const el=document.getElementById('cfg-paper-index-pause'); if(el){ for(let o of el.options){ if(parseFloat(o.value)===parseFloat(h)){ el.value=o.value; break; } } }" />
-                </div>
-                <div>
-                  <span class="cfg-sublabel">Single-Loss Cooldown (Mins)</span>
-                  <input type="number" id="cfg-paper-cooldown" class="cfg-input" value="15" min="5" max="120" />
-                </div>
               </div>
-              <span class="cfg-hint">2 consecutive losses trigger the 120-min blocking period; 3 consecutive losses stop trading for the day.</span>
+              <span class="cfg-hint">Daily loss-streak pauses and lockdowns are disabled; use blocked time windows or optional fixed trade caps below.</span>
             </div>
 
             <!-- Segment Execution Windows, Trade Limits & Lockdown Periods (Moved from Accounts & Funds) -->
@@ -11199,30 +11202,15 @@
                   </div>
                   <button type="button" class="cfg-btn" onclick="addCfgBlockedSlot('index')" style="height: 36px; padding: 0 12px; background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); border-radius: 6px; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap;">+ Add Slot</button>
                 </div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;" class="cfg-chg-subgrid-2">
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-trades-index">Index Trades/Day</label>
-                    <select id="cfg-paper-trades-index" class="cfg-select">
-                      <option value="dynamic" selected>⚡ Dynamic (Profit: ∞ | 2-Loss: 120m | 3-Loss: Stop)</option>
-                      <option value="4">4 Trades (Fixed)</option>
-                      <option value="2">2 Trades</option>
-                      <option value="3">3 Trades</option>
-                      <option value="5">5 Trades</option>
-                      <option value="0">Uncapped</option>
-                    </select>
-                  </div>
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-index-pause">Index Lockdown Period</label>
-                    <select id="cfg-paper-index-pause" class="cfg-select"
-                      onchange="const m=Math.round(parseFloat(this.value)*60); const b=document.getElementById('cfg-risk-block-mins'); if(b)b.value=m;">
-                      <option value="1.0">1.0 Hour (60 mins)</option>
-                      <option value="1.5">1.5 Hours (90 mins)</option>
-                      <option value="2.0" selected>2.0 Hours (120 mins)</option>
-                      <option value="2.5">2.5 Hours (150 mins)</option>
-                      <option value="3.0">3.0 Hours (180 mins)</option>
-                      <option value="4.0">4.0 Hours (240 mins)</option>
-                    </select>
-                  </div>
+                <div class="cfg-field" style="margin: 0;">
+                  <label class="cfg-label" for="cfg-paper-trades-index">Index Trades/Day</label>
+                  <select id="cfg-paper-trades-index" class="cfg-select">
+                    <option value="0" selected>Uncapped (Unlimited)</option>
+                    <option value="2">2 Trades</option>
+                    <option value="3">3 Trades</option>
+                    <option value="4">4 Trades (Fixed)</option>
+                    <option value="5">5 Trades</option>
+                  </select>
                 </div>
               </div>
 
@@ -11241,29 +11229,15 @@
                   </div>
                   <button type="button" class="cfg-btn" onclick="addCfgBlockedSlot('mcx')" style="height: 36px; padding: 0 12px; background: rgba(251,146,60,0.16); color: #fb923c; border: 1px solid rgba(251,146,60,0.35); border-radius: 6px; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap;">+ Add Slot</button>
                 </div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;" class="cfg-chg-subgrid-2">
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-trades-comm">MCX Trades/Day</label>
-                    <select id="cfg-paper-trades-comm" class="cfg-select">
-                      <option value="dynamic" selected>⚡ Dynamic (Profit: ∞ | 2-Loss: Lockdown | 3-Loss: Stop)</option>
-                      <option value="4">4 Trades (Fixed)</option>
-                      <option value="2">2 Trades</option>
-                      <option value="3">3 Trades</option>
-                      <option value="5">5 Trades</option>
-                      <option value="0">Uncapped</option>
-                    </select>
-                  </div>
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-comm-pause">MCX Lockdown Period</label>
-                    <select id="cfg-paper-comm-pause" class="cfg-select">
-                      <option value="1.0">1.0 Hour</option>
-                      <option value="1.5">1.5 Hours</option>
-                      <option value="2.0">2.0 Hours</option>
-                      <option value="2.5" selected>2.5 Hours (Default)</option>
-                      <option value="3.0">3.0 Hours</option>
-                      <option value="4.0">4.0 Hours</option>
-                    </select>
-                  </div>
+                <div class="cfg-field" style="margin: 0;">
+                  <label class="cfg-label" for="cfg-paper-trades-comm">MCX Trades/Day</label>
+                  <select id="cfg-paper-trades-comm" class="cfg-select">
+                    <option value="0" selected>Uncapped (Unlimited)</option>
+                    <option value="2">2 Trades</option>
+                    <option value="3">3 Trades</option>
+                    <option value="4">4 Trades (Fixed)</option>
+                    <option value="5">5 Trades</option>
+                  </select>
                 </div>
               </div>
 
@@ -11282,25 +11256,13 @@
                   </div>
                   <button type="button" class="cfg-btn" onclick="addCfgBlockedSlot('gold')" style="height: 36px; padding: 0 12px; background: rgba(250,204,21,0.16); color: #facc15; border: 1px solid rgba(250,204,21,0.35); border-radius: 6px; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap;">+ Add Slot</button>
                 </div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;" class="cfg-chg-subgrid-2">
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-trades-gold">Gold Trades/Day</label>
-                    <select id="cfg-paper-trades-gold" class="cfg-select">
-                      <option value="dynamic" selected>⚡ Dynamic (Standby)</option>
-                      <option value="4">4 Trades (Fixed)</option>
-                      <option value="2">2 Trades</option>
-                      <option value="0">Uncapped</option>
-                    </select>
-                  </div>
-                  <div class="cfg-field" style="margin: 0;">
-                    <label class="cfg-label" for="cfg-paper-gold-pause">Gold Lockdown Period</label>
-                    <select id="cfg-paper-gold-pause" class="cfg-select">
-                      <option value="1.0">1.0 Hour</option>
-                      <option value="2.0" selected>2.0 Hours (Default)</option>
-                      <option value="2.5">2.5 Hours</option>
-                      <option value="3.0">3.0 Hours</option>
-                    </select>
-                  </div>
+                <div class="cfg-field" style="margin: 0;">
+                  <label class="cfg-label" for="cfg-paper-trades-gold">Gold Trades/Day</label>
+                  <select id="cfg-paper-trades-gold" class="cfg-select">
+                    <option value="0" selected>Uncapped (Unlimited)</option>
+                    <option value="2">2 Trades</option>
+                    <option value="4">4 Trades (Fixed)</option>
+                  </select>
                 </div>
               </div>
             </div>
@@ -12687,8 +12649,8 @@
     }
 
     const cfgBlockedSlots = {
-      index: [['09:15', '10:05']],
-      mcx: [['09:15', '10:05']],
+      index: [],
+      mcx: [],
       gold: []
     };
 
@@ -12805,6 +12767,9 @@
 
       const maxTr = (maxIdx > 0 && maxComm > 0) ? (maxIdx + maxComm) : 0;
 
+      const enabledIndices = Array.from(document.querySelectorAll('.cfg-index-sym-chk:checked')).map(el => el.value);
+      window._enabledIndices = enabledIndices;
+
       try {
         const resPaper = await fetch('/api/paper/config', {
           method: 'POST',
@@ -12815,6 +12780,7 @@
             commodity_capital: mcxCap,
             gold_capital: goldCap,
             equity_trading_enabled: idxEnabled,
+            enabled_indices: enabledIndices,
             commodity_trading_enabled: mcxEnabled,
             gold_trading_enabled: goldEnabled,
             blocked_slots: cfgBlockedSlots.index.map(s => s[0] + '-' + s[1]).join(', '),
@@ -12828,6 +12794,7 @@
             segment_configs: {
               index: {
                 enabled: idxEnabled,
+                enabled_indices: enabledIndices,
                 capital: paperCap,
                 strategy: paperStrat,
                 blocked_time_slots: cfgBlockedSlots.index.slice(),
@@ -13076,7 +13043,7 @@
         if (document.getElementById('cfg-index-enabled')) document.getElementById('cfg-index-enabled').value = 'true';
         if (document.getElementById('cfg-paper-capital')) document.getElementById('cfg-paper-capital').value = '20000';
         if (document.getElementById('cfg-paper-strategy')) document.getElementById('cfg-paper-strategy').value = 'dual_xgboost_macro';
-        cfgBlockedSlots.index = [['09:15', '10:05']];
+        cfgBlockedSlots.index = [];
         if (document.getElementById('cfg-paper-block-from')) document.getElementById('cfg-paper-block-from').value = '';
         if (document.getElementById('cfg-paper-block-to')) document.getElementById('cfg-paper-block-to').value = '';
         renderCfgBlockedSlots('index');
@@ -13086,7 +13053,7 @@
         if (document.getElementById('cfg-mcx-enabled')) document.getElementById('cfg-mcx-enabled').value = 'true';
         if (document.getElementById('cfg-mcx-capital')) document.getElementById('cfg-mcx-capital').value = '50000';
         if (document.getElementById('cfg-mcx-strategy')) document.getElementById('cfg-mcx-strategy').value = 'dual_xgboost_macro';
-        cfgBlockedSlots.mcx = [['09:15', '10:05']];
+        cfgBlockedSlots.mcx = [];
         if (document.getElementById('cfg-mcx-block-from')) document.getElementById('cfg-mcx-block-from').value = '';
         if (document.getElementById('cfg-mcx-block-to')) document.getElementById('cfg-mcx-block-to').value = '';
         renderCfgBlockedSlots('mcx');
@@ -13668,6 +13635,13 @@
           if (document.getElementById('cfg-index-enabled')) {
             document.getElementById('cfg-index-enabled').value = String(Boolean(idxCfg.enabled ?? pCfg.equity_trading_enabled ?? true));
           }
+          const loadedEnabledIdx = Array.isArray(idxCfg.enabled_indices)
+            ? idxCfg.enabled_indices
+            : (Array.isArray(pCfg.enabled_indices) ? pCfg.enabled_indices : ['NIFTY', 'SENSEX']);
+          window._enabledIndices = loadedEnabledIdx;
+          document.querySelectorAll('.cfg-index-sym-chk').forEach(chk => {
+            chk.checked = loadedEnabledIdx.includes(chk.value);
+          });
           if (document.getElementById('cfg-paper-strategy')) {
             document.getElementById('cfg-paper-strategy').value = idxCfg.strategy || pCfg.equity_strategy || pCfg.strategy || 'dual_xgboost_macro';
           }
@@ -18847,6 +18821,46 @@
       popover.style.display = 'block';
     }
 
+    function _isCardEnabledForTab(tab, rawSym) {
+      const sym = String(rawSym || '').toUpperCase().replace(/\s+/g, '');
+      const st = tab === 'live' ? (window.lastLiveState || {}) : (window.lastPaperState || {});
+      const cfg = st.config || st || {};
+      const sc = cfg.segment_configs || {};
+
+      let idxOn, mcxOn, goldOn;
+      if (tab === 'live') {
+        const idxM = st.index_live_mode || cfg.index_live_mode || 'Manual';
+        const mcxM = st.commodity_live_mode || cfg.commodity_live_mode || 'Manual';
+        const goldM = st.gold_live_mode || cfg.gold_live_mode || 'Disabled';
+        idxOn = (idxM !== 'Disabled') && (cfg.equity_trading_enabled !== false);
+        mcxOn = (mcxM !== 'Disabled') && (cfg.commodity_trading_enabled !== false);
+        goldOn = (goldM !== 'Disabled') && Boolean(cfg.gold_trading_enabled ?? (goldM !== 'Disabled'));
+      } else {
+        idxOn = (sc.index?.enabled ?? cfg.equity_trading_enabled ?? st.equity_trading_enabled ?? true) !== false;
+        mcxOn = (sc.mcx?.enabled ?? cfg.commodity_trading_enabled ?? st.commodity_trading_enabled ?? true) !== false;
+        goldOn = Boolean(sc.gold?.enabled ?? cfg.gold_trading_enabled ?? st.gold_trading_enabled ?? false);
+      }
+
+      if (sym.includes('GOLD') || sym.includes('SILVER')) return goldOn;
+      if (sym.includes('CRUDE') || sym.includes('NATURALGAS') || sym.includes('NATGAS')) return mcxOn;
+
+      if (!idxOn) return false;
+      const enabledIdx = Array.isArray(window._enabledIndices)
+        ? window._enabledIndices
+        : (Array.isArray(window.lastPaperState?.enabled_indices)
+            ? window.lastPaperState.enabled_indices
+            : (Array.isArray(cfg.enabled_indices)
+                ? cfg.enabled_indices
+                : (Array.isArray(sc.index?.enabled_indices) ? sc.index.enabled_indices : ['NIFTY', 'SENSEX'])));
+      const hasIdx = s => enabledIdx.includes(s);
+      if (sym.includes('BANKNIFTY') || sym.includes('CNXBAN') || sym.includes('NIFTYBANK')) return hasIdx('BANKNIFTY');
+      if (sym.includes('FINNIFTY')) return hasIdx('FINNIFTY');
+      if (sym.includes('MIDCP') || sym.includes('MIDCAP')) return hasIdx('MIDCPNIFTY');
+      if (sym.includes('SENSEX') || sym.includes('BSESEN')) return hasIdx('SENSEX');
+      if (sym.includes('NIFTY')) return hasIdx('NIFTY');
+      return true;
+    }
+
     function renderOrUpdateIndicesGrid(tab, indices) {
       const gridId = `${tab}-indices-grid`;
       const indicesGrid = document.getElementById(gridId);
@@ -18857,7 +18871,25 @@
         window.indicesData[`${tab}_${idx.symbol}`] = idx;
       });
 
-      indices.forEach(idx => {
+      const visibleIndices = indices.filter(idx => {
+        const show = _isCardEnabledForTab(tab, idx.symbol);
+        if (!show) {
+          const oldCard = indicesGrid.querySelector(`[data-sym="${idx.symbol}"]`) || document.getElementById(`${tab}-card-${idx.symbol}`);
+          if (oldCard) oldCard.remove();
+        }
+        return show;
+      });
+      // Also prune any previously rendered cards whose symbol is no longer enabled
+      Array.from(indicesGrid.children).forEach(child => {
+        const cid = child.id || '';
+        const prefix = `${tab}-card-`;
+        if (cid.startsWith(prefix)) {
+          const csym = cid.slice(prefix.length);
+          if (!_isCardEnabledForTab(tab, csym)) child.remove();
+        }
+      });
+
+      visibleIndices.forEach(idx => {
         const isUp = (idx.trend || '').toUpperCase() === 'UP' || (Number(idx.change_pts || 0) >= 0);
         const icon = isUp ? '▲' : '▼';
         const ptsSign = Number(idx.change_pts || 0) >= 0 ? '+' : '';
@@ -19482,7 +19514,19 @@
           ? meta.indices
           : ((window.lastPaperState && Array.isArray(window.lastPaperState.indices)) ? window.lastPaperState.indices : []);
 
-        const trackedSymbols = ['NIFTY', 'SENSEX', 'CRUDEOIL', 'GOLD'];
+        const pEnabledIdx = Array.isArray(cfg.enabled_indices)
+          ? cfg.enabled_indices
+          : (Array.isArray(cfg.segment_configs?.index?.enabled_indices)
+              ? cfg.segment_configs.index.enabled_indices
+              : (Array.isArray(window._enabledIndices) ? window._enabledIndices : ['NIFTY', 'SENSEX']));
+        const pMcxOn = (cfg.segment_configs?.mcx?.enabled ?? cfg.commodity_trading_enabled ?? true) !== false;
+        const pGoldOn = Boolean(cfg.segment_configs?.gold?.enabled ?? cfg.gold_trading_enabled ?? false);
+        const pIdxList = (cfg.equity_trading_enabled === false) ? [] : pEnabledIdx;
+        const trackedSymbols = [
+          ...pIdxList,
+          ...(pMcxOn ? ['CRUDEOIL'] : []),
+          ...(pGoldOn ? ['GOLD'] : []),
+        ];
         const rowsHtml = trackedSymbols.map(sym => {
           const item = indicesList.find(i => i.symbol === sym) || indicesList.find(i => (i.symbol || '').includes(sym)) || { symbol: sym, name: sym };
           const sName = item.name || sym;
@@ -20260,7 +20304,17 @@
           ? meta.recent_engine_events
           : ((window.lastLiveState && Array.isArray(window.lastLiveState.recent_engine_events)) ? window.lastLiveState.recent_engine_events : []);
 
-        const trackedSymbols = ['NIFTY', 'SENSEX', 'CRUDEOIL', 'GOLD'];
+        const lEnabledIdx = Array.isArray(window._enabledIndices)
+          ? window._enabledIndices
+          : (Array.isArray(window.lastPaperState?.enabled_indices)
+              ? window.lastPaperState.enabled_indices
+              : (Array.isArray(meta?.enabled_indices) ? meta.enabled_indices : ['NIFTY', 'SENSEX']));
+        const lIdxList = (idxM === 'Disabled') ? [] : lEnabledIdx;
+        const trackedSymbols = [
+          ...lIdxList,
+          ...(commM !== 'Disabled' ? ['CRUDEOIL'] : []),
+          ...(goldM !== 'Disabled' ? ['GOLD'] : []),
+        ];
         const rowsHtml = trackedSymbols.map(sym => {
           const item = indicesList.find(i => i.symbol === sym) || indicesList.find(i => (i.symbol || '').includes(sym)) || { symbol: sym, name: sym };
           const sName = item.name || sym;
@@ -20269,7 +20323,7 @@
           const isMktOpen = item.is_market_open !== undefined ? Boolean(item.is_market_open) : Boolean(mktStat && mktStat.isOpen);
 
           let sMode = 'Disabled';
-          if (sym === 'NIFTY' || sym === 'SENSEX') sMode = idxM;
+          if (['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'].includes(sym)) sMode = idxM;
           else if (sym === 'CRUDEOIL') sMode = commM;
           else if (sym === 'GOLD') sMode = goldM;
 

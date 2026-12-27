@@ -1540,6 +1540,12 @@ async def update_paper_trading_config(payload: Dict[str, Any] = Body(...)):
     """Updates paper trading parameters from cogwheel modal."""
     res = paper_daemon.update_config(payload)
     try:
+        if "enabled_indices" in payload or ("segment_configs" in payload and "enabled_indices" in (payload.get("segment_configs") or {}).get("index", {})):
+            live_daemon.enabled_indices = list(getattr(paper_daemon, "enabled_indices", ["NIFTY", "SENSEX"]))
+            live_daemon._save_state()
+    except Exception:
+        pass
+    try:
         await broadcast_paper_full_state()
     except Exception:
         pass
@@ -4307,7 +4313,8 @@ async def on_startup():
             from trading_engine.live_engine.live_trade_daemon import live_trade_daemon
             from trading_engine.live_engine.paper_trade_daemon import paper_daemon
             await asyncio.to_thread(live_trade_daemon.sync_broker_data, force=True)
-            await asyncio.to_thread(paper_daemon.bootstrap_indices_quotes)
+            from trading_engine.core.trading_rules import sync_shared_indices_quotes
+            await asyncio.to_thread(sync_shared_indices_quotes, [paper_daemon.indices, live_trade_daemon.indices])
         except Exception as sync_err:
             print(f"Startup: Error synchronizing live broker funds: {sync_err}", flush=True)
     except Exception as e:
@@ -5670,6 +5677,11 @@ def on_broker_websocket_tick(tick: Dict[str, Any]):
             return
         # Route pure .2 Market Depth packets directly to market_depth table (never touch LTP/candle/daemon buses)
         if tick.get("packet_type") == "depth":
+            try:
+                if "live_trade_daemon" in globals() and hasattr(live_trade_daemon, "update_depth"):
+                    live_trade_daemon.update_depth(tick)
+            except Exception:
+                pass
             enqueue_depth_for_db(
                 symbol=symbol,
                 bids=tick.get("bids") or [],

@@ -27,7 +27,7 @@ class EntryPlanContext:
     broker_adapter: Optional[Any] = None
     use_live_bus: bool = False
     require_real_data: bool = False
-    enable_smart_strike: bool = True
+    enable_smart_strike: bool = False
     allow_basket: bool = False
     bars: Optional[Union[List[Dict[str, Any]], Any]] = None
     expected_spot_move_pts: Optional[float] = None
@@ -128,7 +128,7 @@ class BaseEntryPlanner(ABC):
         target_und = self.resolve_target_underlying(ctx)
         struct, exp_tgt_pts, exp_sl_pts = self.resolve_market_structure(ctx, is_call)
 
-        if self.use_smart_strike_primary:
+        if self.use_smart_strike_primary and ctx.enable_smart_strike:
             return self._build_smart_strike_primary_plan(
                 ctx, target_und, is_call, opt_type, struct, exp_tgt_pts, exp_sl_pts
             )
@@ -410,6 +410,18 @@ class BaseEntryPlanner(ABC):
             units = lot_size if allowed else 0
             required_margin = cost_1_lot if allowed else 0.0
             reason = "OK" if allowed else f"Insufficient available capital. 1 lot requires ₹{cost_1_lot:,.2f} margin, but available capital is only ₹{ctx.available_capital:,.2f}."
+        elif str(ctx.sizing_mode or "").strip().lower().startswith("cap_") and str(ctx.sizing_mode or "").strip().lower().endswith("pct"):
+            # Exact parity with OptVixSFBacktestEngine cap_XXpct sizing (50/85/95/100)
+            from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
+            cap_frac = parse_cap_pct_sizing_mode(ctx.sizing_mode) or 0.50
+            cost_1_lot = round(est_prem * lot_size, 2)
+            affordable_lots = int(ctx.available_capital // cost_1_lot) if ctx.available_capital > 0 and cost_1_lot > 0 else 0
+            target_lots = max(1, int((ctx.capital * cap_frac) // cost_1_lot)) if cost_1_lot > 0 else 0
+            lots = min(max_lots, affordable_lots, target_lots) if affordable_lots >= 1 else 0
+            units = lots * lot_size
+            required_margin = round(lots * cost_1_lot, 2)
+            allowed = (lots >= 1) and (required_margin <= ctx.available_capital)
+            reason = "OK" if allowed else f"Insufficient available capital. 1 lot requires ₹{cost_1_lot:,.2f} margin, but available capital is only ₹{ctx.available_capital:,.2f}."
         elif self.sizing_style == "risk_lots":
             cost_1_lot = est_prem * lot_size
             max_affordable = int(ctx.available_capital // cost_1_lot) if ctx.available_capital > 0 and cost_1_lot > 0 else 0
@@ -464,8 +476,9 @@ class BaseEntryPlanner(ABC):
 
         tgt_u = float(cfg.get("tgt_u", 0.0))
         sl_u = float(cfg.get("sl_u", 0.0))
-        opt_tgt_pts = float(cfg.get("opt_tgt_pts", 30.0))
-        opt_sl_pts = float(cfg.get("opt_sl_pts", 15.0))
+        raw_tgt_pts = float(cfg.get("opt_tgt_pts", 24.0))
+        opt_tgt_pts = min(raw_tgt_pts, max(16.0, round(est_prem * 0.30, 1))) if est_prem > 0 else raw_tgt_pts
+        opt_sl_pts = float(cfg.get("opt_sl_pts", 16.0))
         target_u = round(ctx.spot_price + tgt_u, 2) if is_call else round(ctx.spot_price - tgt_u, 2)
         sl_u_val = round(ctx.spot_price - sl_u, 2) if is_call else round(ctx.spot_price + sl_u, 2)
         target_opt = round(est_prem + opt_tgt_pts, 2)
@@ -519,12 +532,17 @@ class BaseEntryPlanner(ABC):
 
 
 class NiftyEntryPlanner(BaseEntryPlanner):
-    """NIFTY SmartStrikeOptimizer primary planner with structural POC/S&R targets."""
+    """NIFTY ATM planner with structural POC/S&R targets (SmartStrike disabled)."""
 
     symbol = "NIFTY"
     exchange = "NSE"
-    use_smart_strike_primary = True
+    otm_steps = 0
+    use_smart_strike_primary = False
     default_lot_size = 65
+
+    def get_strategy_config(self) -> Optional[Dict[str, Any]]:
+        from trading_engine.quant_core.strategies.unified_ai_trader import NIFTY_STRATEGY_CONFIG
+        return NIFTY_STRATEGY_CONFIG
 
     def resolve_market_structure(
         self, ctx: EntryPlanContext, is_call: bool
@@ -682,11 +700,11 @@ class SensexEntryPlanner(BaseEntryPlanner):
 
 
 class CrudeEntryPlanner(BaseEntryPlanner):
-    """MCX CRUDEOIL ATM planner with SmartStrikeOptimizer budget fallback."""
+    """MCX CRUDEOIL ATM planner (SmartStrike fallback disabled)."""
 
     symbol = "CRUDEOIL"
     exchange = "MCX"
-    allow_smart_strike_fallback = True
+    allow_smart_strike_fallback = False
     sizing_style = "risk_margin"
     default_lot_size = 100
     default_max_lots = 20
@@ -697,11 +715,11 @@ class CrudeEntryPlanner(BaseEntryPlanner):
 
 
 class GoldEntryPlanner(BaseEntryPlanner):
-    """MCX GOLD/GOLDM ATM planner with capital-tier variant & SmartStrike fallback."""
+    """MCX GOLD/GOLDM ATM planner (SmartStrike fallback disabled)."""
 
     symbol = "GOLD"
     exchange = "MCX"
-    allow_smart_strike_fallback = True
+    allow_smart_strike_fallback = False
     sizing_style = "risk_margin"
     default_lot_size = 10
     default_max_lots = 10

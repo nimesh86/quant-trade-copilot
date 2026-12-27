@@ -9,7 +9,10 @@
     "indicator_adapter": "bss_pro_v5",
     "freeze_lots": 27,
     "slice_delay_ms": 250,
-    "auto_square_off_time": "15:15"
+    "auto_square_off_time": "15:15",
+    "passive_limit_entry": true,
+    "passive_limit_timeout_sec": 3.0,
+    "passive_limit_max_depth_age_sec": 2.0
   },
   "paper": {
     "initial_capital": 500000.0,
