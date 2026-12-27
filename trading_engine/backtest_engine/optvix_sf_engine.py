@@ -27,6 +27,7 @@ import pandas as pd
 import psycopg2
 from dotenv import dotenv_values
 from trading_engine.backtest_engine.scorecard import ScorecardGenerator
+from trading_engine.core.trading_rules import is_time_in_blocked_intervals, parse_blocked_intervals
 from trading_engine.quant_core.contracts import TradeRecord
 from trading_engine.quant_core.costs import CostCalculator
 from trading_engine.quant_core.strategies.optvix_sf_core import (
@@ -34,35 +35,58 @@ from trading_engine.quant_core.strategies.optvix_sf_core import (
     DEFAULT_COOLDOWN_BARS,
     DEFAULT_MARGIN,
     DEFAULT_THRESHOLD,
+    MODEL_PROFILES,
     NIFTY_LOT_SIZE,
     NSE_FREEZE_LOTS,
+    PUREDIR_V3_FEATURES,
     TRAILING_SL_ENABLED,
+    PureDirV3Ensemble,
     compute_atr_barriers,
     compute_optvix_sf_features,
+    compute_puredir_v3_features,
     evaluate_fixed_barrier_exit,
     make_3class_signals,
+    resolve_optvix_profile,
 )
 
 logger = logging.getLogger("optvix_sf_engine")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-MODEL_CANDIDATES = [
-    PROJECT_ROOT / "models" / "saved" / "xgboost_optvix_sf_NIFTY_cfg2_till20260630.joblib",
-    PROJECT_ROOT / "self_engine" / "artifacts" / "xgboost_optvix_sf_NIFTY_cfg2_till20260630.joblib",
-]
+MODEL_CANDIDATES_BY_PROFILE = {
+    "cfg2": [
+        PROJECT_ROOT / "models" / "saved" / "xgboost_optvix_sf_NIFTY_cfg2_till20260630.joblib",
+        PROJECT_ROOT / "self_engine" / "artifacts" / "xgboost_optvix_sf_NIFTY_cfg2_till20260630.joblib",
+    ],
+    "active_cb": [
+        PROJECT_ROOT / "models" / "saved" / "catboost_optvix_sf_active_NIFTY_35_20_h60_till20260630.cbm",
+        PROJECT_ROOT / "self_engine" / "artifacts" / "catboost_optvix_sf_active_NIFTY_35_20_h60_till20260630.cbm",
+    ],
+    "puredir_v3": [
+        PROJECT_ROOT / "models" / "saved" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+        PROJECT_ROOT / "self_engine" / "artifacts" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+    ],
+}
 
-_CACHED_MODEL = None
+_CACHED_MODELS: Dict[str, Any] = {}
 
 
-def _load_model():
-    global _CACHED_MODEL
-    if _CACHED_MODEL is not None:
-        return _CACHED_MODEL
-    for p in MODEL_CANDIDATES:
+def _load_model(profile: str = "cfg2"):
+    if profile in _CACHED_MODELS:
+        return _CACHED_MODELS[profile]
+    cands = MODEL_CANDIDATES_BY_PROFILE.get(profile, MODEL_CANDIDATES_BY_PROFILE["cfg2"])
+    for p in cands:
         if p.exists():
-            _CACHED_MODEL = joblib.load(p)
-            logger.info(f"Loaded Opt+VIX-SF CFG2 model from {p}")
-            return _CACHED_MODEL
-    raise FileNotFoundError(f"Opt+VIX-SF model not found in: {[str(p) for p in MODEL_CANDIDATES]}")
+            if profile == "puredir_v3":
+                m = PureDirV3Ensemble(p)
+            elif profile == "active_cb":
+                from catboost import CatBoostClassifier
+                m = CatBoostClassifier()
+                m.load_model(str(p))
+            else:
+                m = joblib.load(p)
+            _CACHED_MODELS[profile] = m
+            logger.info(f"Loaded Opt+VIX-SF ({profile}) model from {p}")
+            return m
+    raise FileNotFoundError(f"Opt+VIX-SF ({profile}) model not found in: {[str(p) for p in cands]}")
 
 
 def _get_db_connection():
@@ -78,9 +102,9 @@ def _get_db_connection():
     return _tunnel_conn()
 
 
-def _load_spot_and_options_from_db(date_from: str, date_to: str) -> Tuple[pd.DataFrame, Dict[Tuple, Tuple[float, str]]]:
+def _load_spot_and_options_from_db(date_from: str, date_to: str, warmup_days: int = 15) -> Tuple[pd.DataFrame, Dict[Tuple, Tuple[float, str]]]:
     """Load 1m NIFTY spot, aggregated real option features, india_vix_1m, and option close lookup from TimescaleDB."""
-    warmup_start = (pd.Timestamp(date_from) - pd.Timedelta(days=15)).strftime("%Y-%m-%d")
+    warmup_start = (pd.Timestamp(date_from) - pd.Timedelta(days=int(warmup_days))).strftime("%Y-%m-%d")
     ts_warm = f"{warmup_start} 09:15:00+05:30"
     ts_start = f"{date_from} 09:15:00+05:30"
     ts_end = f"{date_to} 15:29:59+05:30"
@@ -210,6 +234,17 @@ def _load_spot_and_options_from_db(date_from: str, date_to: str) -> Tuple[pd.Dat
         .rename(columns={"strike": "put_wall_strike"})
     )
 
+    # Strictly causal expiry per minute: ignore corrupted oi=0 or expired rows
+    valid_exp_mask = (opt_df["oi"] > 0) & (
+        pd.to_datetime(opt_df["expiry"]).dt.date >= opt_df["datetime_ist"].dt.date
+    )
+    causal_exp = (
+        opt_df.loc[valid_exp_mask]
+        .groupby("datetime_ist", as_index=False)["expiry"]
+        .min()
+        .rename(columns={"expiry": "expiry_date_causal"})
+    )
+
     agg = opt_df.groupby("datetime_ist", as_index=False).agg(
         expiry_date=("expiry", "min"),
         ce_oi_total=("ce_oi", "sum"),
@@ -223,6 +258,9 @@ def _load_spot_and_options_from_db(date_from: str, date_to: str) -> Tuple[pd.Dat
         atm_ce_vol=("atm_ce_vol", "max"),
         atm_pe_vol=("atm_pe_vol", "max"),
     )
+    agg = agg.merge(causal_exp, on="datetime_ist", how="left")
+    agg["expiry_date"] = agg["expiry_date_causal"].combine_first(agg["expiry_date"])
+    agg = agg.drop(columns=["expiry_date_causal"])
     agg = agg.merge(ce_walls, on="datetime_ist", how="left").merge(pe_walls, on="datetime_ist", how="left")
 
     merged = spot_df.merge(agg, on="datetime_ist", how="left")
@@ -241,18 +279,34 @@ class OptVixSFBacktestEngine:
         date_from = str(params.get("dateFrom") or params.get("startDate") or "2026-07-01").strip()
         date_to = str(params.get("dateTo") or params.get("endDate") or "2026-12-15").strip()
         capital = float(params.get("capital") or 20000.0)
-        threshold = float(params.get("threshold") or DEFAULT_THRESHOLD)
+        strat_s = str(params.get("strategy") or "optvix_sf_cfg2").lower()
+        profile = resolve_optvix_profile(strat_s)
+        prof_cfg = MODEL_PROFILES[profile]
+        threshold = float(params.get("threshold") or prof_cfg["default_threshold"])
+        margin = float(params.get("margin") if params.get("margin") is not None else prof_cfg["default_margin"])
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or "cap_50pct").strip().lower()
         slip_per_side = float(params.get("slippage_per_side") or 0.0)
         max_lots = int(params.get("max_lots") or 50)
         broker_rate = float(params.get("broker_per_order") or 20.0)
+        skip_expiry = bool(prof_cfg.get("skip_expiry", False))
+        enforce_horizon = bool(prof_cfg.get("enforce_horizon", False))
+        max_hold_bars = int(prof_cfg["barriers"]["horizon"]) if enforce_horizon else 0
+        warmup_days = int(prof_cfg.get("warmup_days", 15))
+        raw_blocked = params.get("blockedTimeSlots") if params.get("blockedTimeSlots") is not None else params.get("blocked_time_slots")
+        blocked_intervals = parse_blocked_intervals(raw_blocked or [])
 
-        merged, opt_lookup = _load_spot_and_options_from_db(date_from, date_to)
+        merged, opt_lookup = _load_spot_and_options_from_db(date_from, date_to, warmup_days=warmup_days)
         if merged.empty or not opt_lookup:
             return ScorecardGenerator.generate([], [], capital, params)
 
-        feat_df = compute_optvix_sf_features(merged)
-        tgt_arr, sl_arr = compute_atr_barriers(feat_df["atr_5m"].to_numpy(dtype=float))
+        if profile == "puredir_v3":
+            feat_df = compute_puredir_v3_features(merged)
+            feat_cols = PUREDIR_V3_FEATURES
+        else:
+            feat_df = compute_optvix_sf_features(merged)
+            feat_cols = ALL_OPTVIX_SF_FEATURES
+
+        tgt_arr, sl_arr = compute_atr_barriers(feat_df["atr_5m"].to_numpy(dtype=float), profile=profile)
         feat_df["tb_tgt"] = tgt_arr
         feat_df["tb_sl"] = sl_arr
 
@@ -265,9 +319,9 @@ class OptVixSFBacktestEngine:
         if eval_df.empty:
             return ScorecardGenerator.generate([], [], capital, params)
 
-        model = _load_model()
-        probs = model.predict_proba(eval_df[ALL_OPTVIX_SF_FEATURES])
-        signals = make_3class_signals(probs, threshold=threshold, margin=DEFAULT_MARGIN)
+        model = _load_model(profile=profile)
+        probs = model.predict_proba(eval_df[feat_cols])
+        signals = make_3class_signals(probs, threshold=threshold, margin=margin)
 
         closes = eval_df["close"].to_numpy(dtype=float)
         highs = eval_df["high"].to_numpy(dtype=float)
@@ -278,6 +332,7 @@ class OptVixSFBacktestEngine:
         hm = ts_pd.dt.strftime("%H:%M").to_numpy()
         tgts = eval_df["tb_tgt"].to_numpy(dtype=float)
         sls = eval_df["tb_sl"].to_numpy(dtype=float)
+        dtes = eval_df["days_to_expiry"].to_numpy(dtype=int)
         n = len(eval_df)
 
         equity = capital
@@ -288,6 +343,10 @@ class OptVixSFBacktestEngine:
         for i in range(n - 1):
             sig = int(signals[i])
             if sig == 0 or i < next_free or hm[i] < "09:20" or hm[i] > "15:00" or dates[i + 1] != dates[i]:
+                continue
+            if skip_expiry and int(dtes[i]) == 0:
+                continue
+            if blocked_intervals and is_time_in_blocked_intervals(hm[i], blocked_intervals):
                 continue
 
             opt_type = "CE" if sig == 1 else "PE"
@@ -323,7 +382,7 @@ class OptVixSFBacktestEngine:
             qty = lots * NIFTY_LOT_SIZE
             n_slices = (lots + NSE_FREEZE_LOTS - 1) // NSE_FREEZE_LOTS
 
-            # Fixed SL/Target evaluation — TRAILING SL DISABLED
+            # Fixed SL/Target evaluation — TRAILING SL DISABLED (horizon enforced when profile requires)
             exit_idx, reason = evaluate_fixed_barrier_exit(
                 sig=sig,
                 spot_entry=spot_entry,
@@ -335,6 +394,7 @@ class OptVixSFBacktestEngine:
                 dates=dates,
                 hm=hm,
                 eod_hhmm="15:15",
+                max_hold_bars=max_hold_bars,
             )
 
             q_exit = opt_lookup.get((ts_arr[exit_idx], atm_strike, opt_type))
@@ -359,7 +419,7 @@ class OptVixSFBacktestEngine:
                 n_slices=n_slices,
                 symbol="NIFTY",
                 is_option=True,
-                broker="kite",
+                broker="breeze",
                 exchange="NSE",
                 broker_per_slice=broker_rate,
                 lots=lots,
@@ -385,7 +445,7 @@ class OptVixSFBacktestEngine:
                     action="BUY_CE" if sig == 1 else "BUY_PE",
                     option_type=opt_type,
                     strike=atm_strike,
-                    indicator="Opt+VIX Scale-Free CFG2",
+                    indicator=prof_cfg["display_name"],
                     probability=f"{prob_val*100:.1f}%",
                     entry_time=dt_entry.strftime("%H:%M:%S"),
                     entry_rate=round(eff_entry, 2),
@@ -417,7 +477,12 @@ class OptVixSFBacktestEngine:
 
         params_out = dict(params)
         params_out["trailing_sl_enabled"] = TRAILING_SL_ENABLED
-        params_out["strategy"] = "optvix_sf_cfg2"
+        strat_map = {
+            "puredir_v3": "optvix_puredir_v3",
+            "active_cb": "optvix_sf_active_cb",
+            "cfg2": "optvix_sf_cfg2",
+        }
+        params_out["strategy"] = strat_map.get(profile, "optvix_sf_cfg2")
         results = ScorecardGenerator.generate(
             trades=trades,
             equity_curve=equity_curve,

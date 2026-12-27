@@ -1,0 +1,59 @@
+{
+  "general": {
+    "provider": "kite",
+    "hist_source": "vps",
+    "hist_endpoint": "https://kesarisoft.com",
+    "live_feed_url": "wss://kesarisoft.com/ws"
+  },
+  "live": {
+    "indicator_adapter": "bss_pro_v5",
+    "freeze_lots": 27,
+    "slice_delay_ms": 250,
+    "auto_square_off_time": "15:15"
+  },
+  "paper": {
+    "initial_capital": 500000.0,
+    "risk_per_trade_pct": 7.0,
+    "consecutive_losses_for_cooldown": 2,
+    "loss_cooldown_mins": 15
+  },
+  "backtest": {
+    "slippage_per_side": 0.5,
+    "depth_slip_per_slice": 0.25
+  },
+  "screener": {
+    "default_min_price": 0.0,
+    "default_max_price": 5000.0,
+    "default_price_tier": "all",
+    "default_sectors": [
+      "all"
+    ],
+    "default_setup": "all",
+    "min_possibility_score": 85,
+    "min_buyer_strength": 70,
+    "gemini_model": "gemini-3.8-flash",
+    "ai_temperature": 0.2,
+    "auto_scan_enabled": true,
+    "auto_scan_time": "08:45",
+    "auto_purge_fo_ban": true,
+    "auto_purge_z_group": true,
+    "max_mwpl_threshold": 90.0,
+    "news_source": "google_rss",
+    "preferred_execution": "both"
+  },
+  "charges": {
+    "breeze_plan_name": "iValue",
+    "breeze_pricing_mode": "per_order",
+    "breeze_brokerage_rate": 20.0,
+    "kite_plan_name": "Standard Flat",
+    "kite_pricing_mode": "per_order",
+    "kite_brokerage_rate": 20.0,
+    "stt_sell_pct": 0.15,
+    "nse_txn_pct": 0.03553,
+    "bse_txn_pct": 0.0325,
+    "sebi_pct": 0.0001,
+    "stamp_buy_pct": 0.003,
+    "gst_pct": 18.0,
+    "round_per_component": true
+  }
+}
