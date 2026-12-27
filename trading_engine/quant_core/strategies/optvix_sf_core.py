@@ -88,6 +88,7 @@ MODEL_PROFILES: Dict[str, Dict] = {
         "default_margin": 0.0,
         "default_sizing_mode": "cap_95pct",
         "default_max_lots": 100,
+        "overflow_itm1_max_lots": 100,
         "model_type": "lt65_35_ensemble",
         "skip_expiry": True,
         "enforce_horizon": True,
@@ -115,6 +116,12 @@ def get_profile_sizing_defaults(strategy_name: Optional[str]) -> Tuple[str, int]
         str(prof.get("default_sizing_mode", DEFAULT_SIZING_MODE)),
         int(prof.get("default_max_lots", DEFAULT_MAX_LOTS)),
     )
+
+
+def get_overflow_itm1_max_lots(strategy_name: Optional[str]) -> int:
+    """Returns max overflow ITM-1 lots allowed after ATM hits max_lots (0 = disabled)."""
+    prof = MODEL_PROFILES.get(resolve_optvix_profile(strategy_name), MODEL_PROFILES["lt65_35"])
+    return max(0, int(prof.get("overflow_itm1_max_lots", 0) or 0))
 
 
 def parse_cap_pct_sizing_mode(sizing_mode: Optional[str]) -> Optional[float]:

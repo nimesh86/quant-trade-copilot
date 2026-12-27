@@ -294,6 +294,11 @@ class OptVixSFBacktestEngine:
         sizing_mode = str(params.get("sizingMode") or params.get("sizing_mode") or prof_cfg.get("default_sizing_mode", "cap_50pct")).strip().lower()
         slip_per_side = float(params.get("slippage_per_side") or 0.0)
         max_lots = int(params.get("max_lots") or prof_cfg.get("default_max_lots", 50))
+        overflow_itm1_max = int(
+            params["overflow_itm1_max_lots"]
+            if params.get("overflow_itm1_max_lots") is not None
+            else prof_cfg.get("overflow_itm1_max_lots", 0)
+        )
         broker_rate = float(params.get("broker_per_order") or 20.0)
         skip_expiry = bool(prof_cfg.get("skip_expiry", False))
         enforce_horizon = bool(prof_cfg.get("enforce_horizon", False))
@@ -435,6 +440,7 @@ class OptVixSFBacktestEngine:
                 lot_size=NIFTY_LOT_SIZE,
             )
             net_pnl = gross_pnl - chg.total
+            eq_before = equity
             equity += net_pnl
             inv_cap = cost_per_lot * lots
             roi_pct = (net_pnl / inv_cap * 100.0) if inv_cap > 0 else 0.0
@@ -442,10 +448,11 @@ class OptVixSFBacktestEngine:
             prob_val = float(probs[i, sig])
             dt_entry = ts_pd.iloc[i]
             dt_exit = ts_pd.iloc[exit_idx]
+            parent_id = f"OPTVIX-{len(trades)+1:04d}"
 
             trades.append(
                 TradeRecord(
-                    id=f"OPTVIX-{len(trades)+1:04d}",
+                    id=parent_id,
                     date=dt_entry.strftime("%Y-%m-%d"),
                     day=dt_entry.strftime("%A"),
                     symbol="NIFTY",
@@ -478,10 +485,101 @@ class OptVixSFBacktestEngine:
                         "p_put": round(float(probs[i, 2]), 4),
                         "threshold": threshold,
                         "n_slices": n_slices,
+                        "leg": "ATM",
                     },
                 )
             )
-            equity_curve.append({"time": dt_exit.strftime("%Y-%m-%d %H:%M"), "equity": round(equity, 2), "pnl": round(net_pnl, 2)})
+            combined_net = net_pnl
+
+            # Dynamic Overflow Leg: ONLY when ATM hits max_lots AND remaining cap budget can buy >= 1 lot ITM-1
+            if overflow_itm1_max > 0 and lots >= max_lots and "fixed" not in sizing_mode:
+                from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
+                _ov_cf = parse_cap_pct_sizing_mode(sizing_mode)
+                _budget_rem = (eq_before * (_ov_cf if _ov_cf is not None else 0.50)) - inv_cap
+                _cash_left = eq_before - inv_cap
+                if _budget_rem > 0 and _cash_left > 0:
+                    itm_strike = atm_strike - 50.0 if sig == 1 else atm_strike + 50.0
+                    q_itm_ent = opt_lookup.get((ts_arr[i], itm_strike, opt_type))
+                    if q_itm_ent and q_itm_ent[0] > 2.0:
+                        eff_itm_ent = float(q_itm_ent[0]) + slip_per_side
+                        cpl_itm = eff_itm_ent * NIFTY_LOT_SIZE
+                        lots_itm = min(overflow_itm1_max, int(_cash_left // cpl_itm), int(_budget_rem // cpl_itm))
+                        if lots_itm >= 1:
+                            q_itm_ex = opt_lookup.get((ts_arr[exit_idx], itm_strike, opt_type))
+                            if not q_itm_ex:
+                                for back in range(exit_idx - 1, i - 1, -1):
+                                    if dates[back] != dates[i]:
+                                        break
+                                    q_b = opt_lookup.get((ts_arr[back], itm_strike, opt_type))
+                                    if q_b:
+                                        q_itm_ex = q_b
+                                        break
+                            if q_itm_ex:
+                                eff_itm_ex = max(0.05, float(q_itm_ex[0]) - slip_per_side)
+                                qty_itm = lots_itm * NIFTY_LOT_SIZE
+                                ns_itm = (lots_itm + NSE_FREEZE_LOTS - 1) // NSE_FREEZE_LOTS
+                                pts_itm = eff_itm_ex - eff_itm_ent
+                                gross_itm = pts_itm * qty_itm
+                                chg_itm = CostCalculator.calculate_charges(
+                                    entry_price=eff_itm_ent,
+                                    exit_price=eff_itm_ex,
+                                    units=qty_itm,
+                                    n_slices=ns_itm,
+                                    symbol="NIFTY",
+                                    is_option=True,
+                                    broker="breeze",
+                                    exchange="NSE",
+                                    broker_per_slice=broker_rate,
+                                    lots=lots_itm,
+                                    lot_size=NIFTY_LOT_SIZE,
+                                )
+                                net_itm = gross_itm - chg_itm.total
+                                equity += net_itm
+                                combined_net += net_itm
+                                inv_itm = cpl_itm * lots_itm
+                                roi_itm = (net_itm / inv_itm * 100.0) if inv_itm > 0 else 0.0
+                                trades.append(
+                                    TradeRecord(
+                                        id=f"{parent_id}-OVF",
+                                        date=dt_entry.strftime("%Y-%m-%d"),
+                                        day=dt_entry.strftime("%A"),
+                                        symbol="NIFTY",
+                                        contract_symbol=q_itm_ent[1],
+                                        side="BULLISH" if sig == 1 else "BEARISH",
+                                        action="BUY_CE" if sig == 1 else "BUY_PE",
+                                        option_type=opt_type,
+                                        strike=itm_strike,
+                                        indicator=f"{prof_cfg['display_name']} [ITM-1 OVF]",
+                                        probability=f"{prob_val*100:.1f}%",
+                                        entry_time=dt_entry.strftime("%H:%M:%S"),
+                                        entry_rate=round(eff_itm_ent, 2),
+                                        exit_time=dt_exit.strftime("%H:%M:%S"),
+                                        exit_rate=round(eff_itm_ex, 2),
+                                        exit_reason=reason,
+                                        points=round(pts_itm, 2),
+                                        gross_pnl=round(gross_itm, 2),
+                                        charges=round(chg_itm.total, 2),
+                                        net_pnl=round(net_itm, 2),
+                                        roi_pct=round(roi_itm, 2),
+                                        lots=lots_itm,
+                                        units=qty_itm,
+                                        charges_breakdown=chg_itm,
+                                        metadata={
+                                            "trailing_sl_enabled": TRAILING_SL_ENABLED,
+                                            "spot_entry": round(spot_entry, 2),
+                                            "spot_target_pts": round(t_pts, 2),
+                                            "spot_sl_pts": round(s_pts, 2),
+                                            "p_call": round(float(probs[i, 1]), 4),
+                                            "p_put": round(float(probs[i, 2]), 4),
+                                            "threshold": threshold,
+                                            "n_slices": ns_itm,
+                                            "leg": "ITM-1_OVERFLOW",
+                                            "parent_trade_id": parent_id,
+                                        },
+                                    )
+                                )
+
+            equity_curve.append({"time": dt_exit.strftime("%Y-%m-%d %H:%M"), "equity": round(equity, 2), "pnl": round(combined_net, 2)})
             next_free = exit_idx + DEFAULT_COOLDOWN_BARS
 
         params_out = dict(params)
