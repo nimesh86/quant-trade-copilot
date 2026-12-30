@@ -46,6 +46,7 @@ from trading_engine.quant_core.strategies.optvix_sf_core import (
     compute_puredir_v3_features,
     evaluate_fixed_barrier_exit,
     make_3class_signals,
+    plan_optvix_entry_legs,
     resolve_optvix_profile,
 )
 
@@ -68,9 +69,14 @@ MODEL_CANDIDATES_BY_PROFILE = {
         PROJECT_ROOT / "models" / "saved" / "optvix_puredir_v3_NIFTY_h120_till20260630",
         PROJECT_ROOT / "self_engine" / "artifacts" / "optvix_puredir_v3_NIFTY_h120_till20260630",
     ],
+    "lt65_35_mc25": [
+        PROJECT_ROOT / "models" / "saved" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+        PROJECT_ROOT / "self_engine" / "artifacts" / "optvix_puredir_v3_NIFTY_h120_till20260630",
+    ],
 }
 
 _CACHED_MODELS: Dict[str, Any] = {}
+_LAST_INDVIX_FETCH_MIN: str = ""
 
 
 def _load_model(profile: str = "cfg2"):
@@ -79,7 +85,11 @@ def _load_model(profile: str = "cfg2"):
     cands = MODEL_CANDIDATES_BY_PROFILE.get(profile, MODEL_CANDIDATES_BY_PROFILE["cfg2"])
     for p in cands:
         if p.exists():
-            if profile == "lt65_35":
+            if profile == "lt65_35_mc25":
+                from trading_engine.quant_core.strategies.optvix_sf_core import MC25RegModel, PureDirLT6535Ensemble
+                m = PureDirLT6535Ensemble(p)
+                _CACHED_MODELS["mc25_sleeve"] = MC25RegModel(p)
+            elif profile == "lt65_35":
                 from trading_engine.quant_core.strategies.optvix_sf_core import PureDirLT6535Ensemble
                 m = PureDirLT6535Ensemble(p)
             elif profile == "puredir_v3":
@@ -134,6 +144,36 @@ def _load_spot_and_options_from_db(date_from: str, date_to: str, warmup_days: in
         hm = spot_df["datetime_ist"].dt.strftime("%H:%M")
         spot_df = spot_df[(hm >= "09:15") & (hm <= "15:29")].drop_duplicates("datetime_ist").reset_index(drop=True)
 
+        # Live-tail fill: append fresh NIFTY 1m OHLC from tick_data if minute_candles lags behind
+        max_spot_ts = spot_df["datetime_ist"].max() if not spot_df.empty else None
+        now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+        eff_end = min(pd.Timestamp(f"{date_to} 15:29:00"), now_ist)
+        if max_spot_ts is None or (eff_end - max_spot_ts) > pd.Timedelta(minutes=1):
+            td_start = (max_spot_ts + pd.Timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S+05:30") if max_spot_ts else ts_start
+            q_td = """
+                SELECT (date_trunc('minute', timestamp) AT TIME ZONE 'Asia/Kolkata') AS datetime_ist,
+                       FIRST(price, timestamp) AS open,
+                       MAX(price) AS high,
+                       MIN(price) AS low,
+                       LAST(price, timestamp) AS close,
+                       COALESCE(MAX(volume) - MIN(volume), 0)::double precision AS volume
+                FROM tick_data
+                WHERE symbol = 'NIFTY'
+                  AND timestamp >= %s::timestamptz
+                  AND timestamp <= %s::timestamptz
+                  AND price > 0
+                GROUP BY 1
+                ORDER BY 1
+            """
+            td_df = pd.read_sql(q_td, conn, params=(td_start, ts_end))
+            if not td_df.empty:
+                td_df["datetime_ist"] = pd.to_datetime(td_df["datetime_ist"]).dt.tz_localize(None)
+                hm_td = td_df["datetime_ist"].dt.strftime("%H:%M")
+                td_df = td_df[(hm_td >= "09:15") & (hm_td <= "15:29")]
+                if not td_df.empty:
+                    spot_df = pd.concat([spot_df, td_df], ignore_index=True)
+                    spot_df = spot_df.drop_duplicates("datetime_ist", keep="last").sort_values("datetime_ist").reset_index(drop=True)
+
         q_vix = """
             SELECT (timestamp AT TIME ZONE 'Asia/Kolkata') AS datetime_ist, close AS vix_close
             FROM india_vix_1m
@@ -145,6 +185,34 @@ def _load_spot_and_options_from_db(date_from: str, date_to: str, warmup_days: in
         if not vix_df.empty:
             vix_df["datetime_ist"] = pd.to_datetime(vix_df["datetime_ist"]).dt.tz_localize(None)
             vix_df = vix_df.drop_duplicates("datetime_ist")
+
+        # Live-tail VIX: fetch INDVIX quote at most once per minute during live market hours & persist
+        try:
+            now_ist_v = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+            max_vix_ts = vix_df["datetime_ist"].max() if not vix_df.empty else None
+            is_today_live = (date_to == now_ist_v.strftime("%Y-%m-%d")) and ("09:15" <= now_ist_v.strftime("%H:%M") <= "15:30")
+            if is_today_live and (max_vix_ts is None or (now_ist_v - max_vix_ts) >= pd.Timedelta(minutes=1)):
+                min_key = now_ist_v.strftime("%Y-%m-%d %H:%M")
+                global _LAST_INDVIX_FETCH_MIN
+                if _LAST_INDVIX_FETCH_MIN != min_key:
+                    _LAST_INDVIX_FETCH_MIN = min_key
+                    from trading_engine.adapters.breeze_adapter import default_breeze_adapter
+                    bc = default_breeze_adapter.connect()
+                    if bc:
+                        vq = bc.get_quotes(stock_code="INDVIX", exchange_code="NSE", product_type="cash")
+                        if isinstance(vq, dict) and vq.get("Success"):
+                            vltp = float(vq["Success"][0].get("ltp") or 0.0)
+                            if vltp > 0:
+                                v_ts = now_ist_v.replace(second=0, microsecond=0)
+                                with conn.cursor() as cur_v:
+                                    cur_v.execute(
+                                        "INSERT INTO india_vix_1m (timestamp, open, high, low, close) VALUES (%s::timestamptz, %s, %s, %s, %s)",
+                                        (v_ts.strftime("%Y-%m-%d %H:%M:00+05:30"), vltp, vltp, vltp, vltp),
+                                    )
+                                conn.commit()
+                                vix_df = pd.concat([vix_df, pd.DataFrame({"datetime_ist": [v_ts], "vix_close": [vltp]})], ignore_index=True).drop_duplicates("datetime_ist", keep="last")
+        except Exception as _ve:
+            logger.debug(f"Live INDVIX tail fetch skipped: {_ve}")
 
         # Load real 1m option bars (prefer option_minute_candles; fill gaps from option_chain if post-Dec-15)
         q_opt = """
@@ -304,14 +372,20 @@ class OptVixSFBacktestEngine:
         enforce_horizon = bool(prof_cfg.get("enforce_horizon", False))
         max_hold_bars = int(prof_cfg["barriers"]["horizon"]) if enforce_horizon else 0
         warmup_days = int(prof_cfg.get("warmup_days", 15))
-        raw_blocked = params.get("blockedTimeSlots") if params.get("blockedTimeSlots") is not None else params.get("blocked_time_slots")
+        if "blockedTimeSlots" in params and params["blockedTimeSlots"] is not None:
+            raw_blocked = params["blockedTimeSlots"]
+        elif "blocked_time_slots" in params and params["blocked_time_slots"] is not None:
+            raw_blocked = params["blocked_time_slots"]
+        else:
+            from trading_engine.core.state_store import get_blocked_time_slots
+            raw_blocked = get_blocked_time_slots("index")
         blocked_intervals = parse_blocked_intervals(raw_blocked or [])
 
         merged, opt_lookup = _load_spot_and_options_from_db(date_from, date_to, warmup_days=warmup_days)
         if merged.empty or not opt_lookup:
             return ScorecardGenerator.generate([], [], capital, params)
 
-        if profile in ("puredir_v3", "lt65_35"):
+        if profile in ("puredir_v3", "lt65_35", "lt65_35_mc25"):
             feat_df = compute_puredir_v3_features(merged)
             feat_cols = PUREDIR_V3_FEATURES
         else:
@@ -347,54 +421,92 @@ class OptVixSFBacktestEngine:
         dtes = eval_df["days_to_expiry"].to_numpy(dtype=int)
         n = len(eval_df)
 
+        # Optional blank-day M_C_2.5 sleeve (ONLY active for lt65_35_mc25; lt65_35 stays untouched)
+        mc_scores = None
+        prim_signal_dates = set()
+        sec_sizing_mode = str(prof_cfg.get("secondary_sizing_mode", "cap_40pct"))
+        sec_thr = float(prof_cfg.get("secondary_threshold", 2.5))
+        if profile == "lt65_35_mc25":
+            from trading_engine.quant_core.strategies.optvix_sf_core import compute_mc25_temporal_features
+            mc_model = _CACHED_MODELS["mc25_sleeve"]
+            mc_scores = mc_model.predict_score(compute_mc25_temporal_features(eval_df))
+            for k in range(n):
+                if int(signals[k]) != 0 and "09:20" <= hm[k] <= "15:00":
+                    if skip_expiry and int(dtes[k]) == 0:
+                        continue
+                    if blocked_intervals and is_time_in_blocked_intervals(hm[k], blocked_intervals):
+                        continue
+                    prim_signal_dates.add(dates[k])
+
         equity = capital
         next_free = 0
         trades: List[TradeRecord] = []
         equity_curve: List[Dict[str, Any]] = []
 
         for i in range(n - 1):
-            sig = int(signals[i])
-            if sig == 0 or i < next_free or hm[i] < "09:20" or hm[i] > "15:00" or dates[i + 1] != dates[i]:
+            if i < next_free or hm[i] < "09:20" or hm[i] > "15:00" or dates[i + 1] != dates[i]:
                 continue
             if skip_expiry and int(dtes[i]) == 0:
                 continue
             if blocked_intervals and is_time_in_blocked_intervals(hm[i], blocked_intervals):
                 continue
 
+            sig = int(signals[i])
+            is_mc_leg = False
+            active_sizing_mode = sizing_mode
+            if sig == 0 and mc_scores is not None and dates[i] not in prim_signal_dates:
+                sc = float(mc_scores[i])
+                if sc >= sec_thr:
+                    sig = 1
+                    is_mc_leg = True
+                    active_sizing_mode = sec_sizing_mode
+                elif sc <= -sec_thr:
+                    sig = 2
+                    is_mc_leg = True
+                    active_sizing_mode = sec_sizing_mode
+            if sig == 0:
+                continue
+
             opt_type = "CE" if sig == 1 else "PE"
             spot_entry = closes[i]
             atm_strike = float(round(spot_entry / 50.0) * 50.0)
             q_entry = opt_lookup.get((ts_arr[i], atm_strike, opt_type))
-            if not q_entry or q_entry[0] <= 2.0:
+            if not q_entry:
                 continue
 
-            opt_entry, contract_sym = q_entry
-            eff_entry = opt_entry + slip_per_side
-            cost_per_lot = eff_entry * NIFTY_LOT_SIZE
-            affordable_lots = int(equity // cost_per_lot)
-            if affordable_lots < 1:
-                continue
+            itm_strike = atm_strike - 50.0 if sig == 1 else atm_strike + 50.0
+            q_itm_ent = opt_lookup.get((ts_arr[i], itm_strike, opt_type)) if overflow_itm1_max > 0 else None
 
             s_pts, t_pts = sls[i], tgts[i]
-            est_opt_sl_pts = max(5.0, 0.50 * s_pts)
-            risk_per_lot = est_opt_sl_pts * NIFTY_LOT_SIZE
+            leg_plan = plan_optvix_entry_legs(
+                profile=profile,
+                direction="CALL" if sig == 1 else "PUT",
+                spot_price=spot_entry,
+                equity=equity,
+                available_capital=equity,
+                atm_raw_price=float(q_entry[0]),
+                atm_contract_symbol=str(q_entry[1]),
+                atm_strike=atm_strike,
+                itm1_raw_price=float(q_itm_ent[0]) if q_itm_ent else None,
+                itm1_contract_symbol=str(q_itm_ent[1]) if q_itm_ent else None,
+                sl_pts=float(s_pts),
+                sizing_mode=active_sizing_mode,
+                max_lots=max_lots,
+                overflow_itm1_max_lots=overflow_itm1_max,
+                slippage_per_side=slip_per_side,
+                lot_size=NIFTY_LOT_SIZE,
+                freeze_lots=NSE_FREEZE_LOTS,
+            )
+            if not leg_plan["allowed"]:
+                continue
 
-            if "7" in sizing_mode and "risk" in sizing_mode:
-                target_lots = max(1, int((equity * 0.07) // risk_per_lot))
-            elif "10" in sizing_mode and "risk" in sizing_mode:
-                target_lots = max(1, int((equity * 0.10) // risk_per_lot))
-            elif "fixed" in sizing_mode:
-                target_lots = 1
-            elif "compounding_7pct" in sizing_mode:
-                target_lots = max(1, int((equity * 0.07) // risk_per_lot))
-            else:
-                from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
-                _cf = parse_cap_pct_sizing_mode(sizing_mode)
-                target_lots = max(1, int((equity * (_cf if _cf is not None else 0.50)) // cost_per_lot))
-
-            lots = min(max_lots, affordable_lots, target_lots)
-            qty = lots * NIFTY_LOT_SIZE
-            n_slices = (lots + NSE_FREEZE_LOTS - 1) // NSE_FREEZE_LOTS
+            atm_leg = leg_plan["legs"][0]
+            eff_entry = atm_leg["eff_entry"]
+            cost_per_lot = atm_leg["cost_per_lot"]
+            lots = atm_leg["lots"]
+            qty = atm_leg["qty"]
+            n_slices = atm_leg["n_slices"]
+            contract_sym = atm_leg["contract_symbol"]
 
             # Fixed SL/Target evaluation — TRAILING SL DISABLED (horizon enforced when profile requires)
             exit_idx, reason = evaluate_fixed_barrier_exit(
@@ -440,12 +552,13 @@ class OptVixSFBacktestEngine:
                 lot_size=NIFTY_LOT_SIZE,
             )
             net_pnl = gross_pnl - chg.total
-            eq_before = equity
             equity += net_pnl
-            inv_cap = cost_per_lot * lots
+            inv_cap = atm_leg["required_margin"]
             roi_pct = (net_pnl / inv_cap * 100.0) if inv_cap > 0 else 0.0
 
-            prob_val = float(probs[i, sig])
+            prob_val = abs(float(mc_scores[i])) if is_mc_leg and mc_scores is not None else float(probs[i, sig])
+            prob_str = f"{prob_val:.2f} ATR" if is_mc_leg else f"{prob_val*100:.1f}%"
+            leg_label = "Opt+VIX M_C_2.5 (Blank)" if is_mc_leg else prof_cfg["display_name"]
             dt_entry = ts_pd.iloc[i]
             dt_exit = ts_pd.iloc[exit_idx]
             parent_id = f"OPTVIX-{len(trades)+1:04d}"
@@ -461,8 +574,8 @@ class OptVixSFBacktestEngine:
                     action="BUY_CE" if sig == 1 else "BUY_PE",
                     option_type=opt_type,
                     strike=atm_strike,
-                    indicator=prof_cfg["display_name"],
-                    probability=f"{prob_val*100:.1f}%",
+                    indicator=leg_label,
+                    probability=prob_str,
                     entry_time=dt_entry.strftime("%H:%M:%S"),
                     entry_rate=round(eff_entry, 2),
                     exit_time=dt_exit.strftime("%H:%M:%S"),
@@ -491,93 +604,85 @@ class OptVixSFBacktestEngine:
             )
             combined_net = net_pnl
 
-            # Dynamic Overflow Leg: ONLY when ATM hits max_lots AND remaining cap budget can buy >= 1 lot ITM-1
-            if overflow_itm1_max > 0 and lots >= max_lots and "fixed" not in sizing_mode:
-                from trading_engine.quant_core.strategies.optvix_sf_core import parse_cap_pct_sizing_mode
-                _ov_cf = parse_cap_pct_sizing_mode(sizing_mode)
-                _budget_rem = (eq_before * (_ov_cf if _ov_cf is not None else 0.50)) - inv_cap
-                _cash_left = eq_before - inv_cap
-                if _budget_rem > 0 and _cash_left > 0:
-                    itm_strike = atm_strike - 50.0 if sig == 1 else atm_strike + 50.0
-                    q_itm_ent = opt_lookup.get((ts_arr[i], itm_strike, opt_type))
-                    if q_itm_ent and q_itm_ent[0] > 2.0:
-                        eff_itm_ent = float(q_itm_ent[0]) + slip_per_side
-                        cpl_itm = eff_itm_ent * NIFTY_LOT_SIZE
-                        lots_itm = min(overflow_itm1_max, int(_cash_left // cpl_itm), int(_budget_rem // cpl_itm))
-                        if lots_itm >= 1:
-                            q_itm_ex = opt_lookup.get((ts_arr[exit_idx], itm_strike, opt_type))
-                            if not q_itm_ex:
-                                for back in range(exit_idx - 1, i - 1, -1):
-                                    if dates[back] != dates[i]:
-                                        break
-                                    q_b = opt_lookup.get((ts_arr[back], itm_strike, opt_type))
-                                    if q_b:
-                                        q_itm_ex = q_b
-                                        break
-                            if q_itm_ex:
-                                eff_itm_ex = max(0.05, float(q_itm_ex[0]) - slip_per_side)
-                                qty_itm = lots_itm * NIFTY_LOT_SIZE
-                                ns_itm = (lots_itm + NSE_FREEZE_LOTS - 1) // NSE_FREEZE_LOTS
-                                pts_itm = eff_itm_ex - eff_itm_ent
-                                gross_itm = pts_itm * qty_itm
-                                chg_itm = CostCalculator.calculate_charges(
-                                    entry_price=eff_itm_ent,
-                                    exit_price=eff_itm_ex,
-                                    units=qty_itm,
-                                    n_slices=ns_itm,
-                                    symbol="NIFTY",
-                                    is_option=True,
-                                    broker="breeze",
-                                    exchange="NSE",
-                                    broker_per_slice=broker_rate,
-                                    lots=lots_itm,
-                                    lot_size=NIFTY_LOT_SIZE,
-                                )
-                                net_itm = gross_itm - chg_itm.total
-                                equity += net_itm
-                                combined_net += net_itm
-                                inv_itm = cpl_itm * lots_itm
-                                roi_itm = (net_itm / inv_itm * 100.0) if inv_itm > 0 else 0.0
-                                trades.append(
-                                    TradeRecord(
-                                        id=f"{parent_id}-OVF",
-                                        date=dt_entry.strftime("%Y-%m-%d"),
-                                        day=dt_entry.strftime("%A"),
-                                        symbol="NIFTY",
-                                        contract_symbol=q_itm_ent[1],
-                                        side="BULLISH" if sig == 1 else "BEARISH",
-                                        action="BUY_CE" if sig == 1 else "BUY_PE",
-                                        option_type=opt_type,
-                                        strike=itm_strike,
-                                        indicator=f"{prof_cfg['display_name']} [ITM-1 OVF]",
-                                        probability=f"{prob_val*100:.1f}%",
-                                        entry_time=dt_entry.strftime("%H:%M:%S"),
-                                        entry_rate=round(eff_itm_ent, 2),
-                                        exit_time=dt_exit.strftime("%H:%M:%S"),
-                                        exit_rate=round(eff_itm_ex, 2),
-                                        exit_reason=reason,
-                                        points=round(pts_itm, 2),
-                                        gross_pnl=round(gross_itm, 2),
-                                        charges=round(chg_itm.total, 2),
-                                        net_pnl=round(net_itm, 2),
-                                        roi_pct=round(roi_itm, 2),
-                                        lots=lots_itm,
-                                        units=qty_itm,
-                                        charges_breakdown=chg_itm,
-                                        metadata={
-                                            "trailing_sl_enabled": TRAILING_SL_ENABLED,
-                                            "spot_entry": round(spot_entry, 2),
-                                            "spot_target_pts": round(t_pts, 2),
-                                            "spot_sl_pts": round(s_pts, 2),
-                                            "p_call": round(float(probs[i, 1]), 4),
-                                            "p_put": round(float(probs[i, 2]), 4),
-                                            "threshold": threshold,
-                                            "n_slices": ns_itm,
-                                            "leg": "ITM-1_OVERFLOW",
-                                            "parent_trade_id": parent_id,
-                                        },
-                                    )
-                                )
+            # Dynamic Overflow Leg (planned identically by optvix_sf_core.plan_optvix_entry_legs)
+            if len(leg_plan["legs"]) > 1:
+                ov_leg = leg_plan["legs"][1]
+                ov_strike = ov_leg["strike"]
+                q_itm_ex = opt_lookup.get((ts_arr[exit_idx], ov_strike, opt_type))
+                if not q_itm_ex:
+                    for back in range(exit_idx - 1, i - 1, -1):
+                        if dates[back] != dates[i]:
+                            break
+                        q_b = opt_lookup.get((ts_arr[back], ov_strike, opt_type))
+                        if q_b:
+                            q_itm_ex = q_b
+                            break
+                if q_itm_ex:
+                    eff_itm_ent = ov_leg["eff_entry"]
+                    eff_itm_ex = max(0.05, float(q_itm_ex[0]) - slip_per_side)
+                    lots_itm = ov_leg["lots"]
+                    qty_itm = ov_leg["qty"]
+                    ns_itm = ov_leg["n_slices"]
+                    pts_itm = eff_itm_ex - eff_itm_ent
+                    gross_itm = pts_itm * qty_itm
+                    chg_itm = CostCalculator.calculate_charges(
+                        entry_price=eff_itm_ent,
+                        exit_price=eff_itm_ex,
+                        units=qty_itm,
+                        n_slices=ns_itm,
+                        symbol="NIFTY",
+                        is_option=True,
+                        broker="breeze",
+                        exchange="NSE",
+                        broker_per_slice=broker_rate,
+                        lots=lots_itm,
+                        lot_size=NIFTY_LOT_SIZE,
+                    )
+                    net_itm = gross_itm - chg_itm.total
+                    equity += net_itm
+                    combined_net += net_itm
+                    inv_itm = ov_leg["required_margin"]
+                    roi_itm = (net_itm / inv_itm * 100.0) if inv_itm > 0 else 0.0
+                    trades.append(
+                        TradeRecord(
+                            id=f"{parent_id}-OVF",
+                            date=dt_entry.strftime("%Y-%m-%d"),
+                            day=dt_entry.strftime("%A"),
+                            symbol="NIFTY",
+                            contract_symbol=ov_leg["contract_symbol"],
+                            side="BULLISH" if sig == 1 else "BEARISH",
+                            action="BUY_CE" if sig == 1 else "BUY_PE",
+                            option_type=opt_type,
+                            strike=ov_strike,
+                            indicator=f"{leg_label} [ITM-1 OVF]",
+                            probability=prob_str,
+                            entry_time=dt_entry.strftime("%H:%M:%S"),
+                            entry_rate=round(eff_itm_ent, 2),
+                            exit_time=dt_exit.strftime("%H:%M:%S"),
+                            exit_rate=round(eff_itm_ex, 2),
+                            exit_reason=reason,
+                            points=round(pts_itm, 2),
+                            gross_pnl=round(gross_itm, 2),
+                            charges=round(chg_itm.total, 2),
+                            net_pnl=round(net_itm, 2),
+                            roi_pct=round(roi_itm, 2),
+                            lots=lots_itm,
+                            units=qty_itm,
+                            charges_breakdown=chg_itm,
+                            metadata={
+                                "trailing_sl_enabled": TRAILING_SL_ENABLED,
+                                "spot_entry": round(spot_entry, 2),
+                                "spot_target_pts": round(t_pts, 2),
+                                "spot_sl_pts": round(s_pts, 2),
+                                "p_call": round(float(probs[i, 1]), 4),
+                                "p_put": round(float(probs[i, 2]), 4),
+                                "threshold": threshold,
+                                "n_slices": ns_itm,
+                                "leg": "ITM-1_OVERFLOW",
+                                "parent_trade_id": parent_id,
+                            },
+                        )
+                    )
 
             equity_curve.append({"time": dt_exit.strftime("%Y-%m-%d %H:%M"), "equity": round(equity, 2), "pnl": round(combined_net, 2)})
             next_free = exit_idx + DEFAULT_COOLDOWN_BARS

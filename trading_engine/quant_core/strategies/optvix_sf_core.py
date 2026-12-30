@@ -94,12 +94,29 @@ MODEL_PROFILES: Dict[str, Dict] = {
         "enforce_horizon": True,
         "warmup_days": 45,
     },
+    "lt65_35_mc25": {
+        "display_name": "Opt+VIX LT65/35 + M_C_2.5 (Blank)",
+        "barriers": PUREDIR_V3_BARRIERS,
+        "default_threshold": 0.65,
+        "default_margin": 0.0,
+        "default_sizing_mode": "cap_95pct",
+        "secondary_sizing_mode": "cap_40pct",
+        "secondary_threshold": 2.5,
+        "default_max_lots": 100,
+        "overflow_itm1_max_lots": 100,
+        "model_type": "lt65_35_mc25_sleeve",
+        "skip_expiry": True,
+        "enforce_horizon": True,
+        "warmup_days": 45,
+    },
 }
 
 
 def resolve_optvix_profile(strategy_str: Optional[str]) -> str:
     """Single-source-of-truth profile resolver for Backtest, Paper, and Live."""
     s = str(strategy_str or "").strip().lower()
+    if "mc25" in s or "mc_25" in s:
+        return "lt65_35_mc25"
     if "puredir" in s or "pure_dir" in s or "v3" in s:
         return "puredir_v3"
     if "active" in s or "catboost" in s or "cb" in s:
@@ -143,6 +160,7 @@ DEFAULT_MARGIN: float = 0.05
 DEFAULT_COOLDOWN_BARS: int = 5
 DEFAULT_SIZING_MODE: str = "cap_50pct"
 DEFAULT_MAX_LOTS: int = 50
+MIN_OPTION_PREMIUM: float = 2.0
 NIFTY_LOT_SIZE: int = 65
 NSE_FREEZE_LOTS: int = 27  # 27 * 65 = 1,755 qty per slice
 
@@ -281,6 +299,54 @@ class PureDirLT6535Ensemble:
         out[:, 1] = p_call
         out[:, 2] = 1.0 - p_call
         return out
+
+
+MC25_TEMPORAL_SOURCE_COLS: Tuple[str, ...] = (
+    "ret_15m_atr", "eff_ratio_30", "eff_ratio_60", "pcr_oi_z20d",
+    "straddle_pct_z20d", "vix_z20d", "di_diff", "close_ema20_atr", "vwap_dist_atr",
+)
+
+
+def compute_mc25_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds the 20 causal velocity/delta features used by frozen M_C_2.5 on top of PureDir V3 (81 -> 101)."""
+    d = df.copy()
+    tdate = d["tdate"]
+    new_cols: Dict[str, np.ndarray] = {}
+    for col in MC25_TEMPORAL_SOURCE_COLS:
+        if col in d.columns:
+            g = d.groupby(tdate)[col]
+            new_cols[f"{col}_d15"] = g.diff(15).fillna(0.0).to_numpy(dtype=np.float32)
+            new_cols[f"{col}_d30"] = g.diff(30).fillna(0.0).to_numpy(dtype=np.float32)
+    ts = pd.to_datetime(d["datetime_ist"])
+    mins_since_open = ((ts.dt.hour * 60 + ts.dt.minute) - 555).clip(0, 375).to_numpy(dtype=np.float32) / 375.0
+    new_cols["tod_frac"] = mins_since_open
+    new_cols["day_rng_vs_atr"] = (d["day_range_atr"] / (d["atr_pct_z20d"].abs() + 1.0)).clip(0, 20).fillna(0.0).to_numpy(dtype=np.float32)
+    return pd.concat([d, pd.DataFrame(new_cols, index=d.index)], axis=1)
+
+
+class MC25RegModel:
+    """Frozen blank-day MFE-asymmetry regressor (50% Ridge(alpha=500) + 50% HistGBR)."""
+
+    def __init__(self, bundle_dir):
+        import json
+        from pathlib import Path
+        import joblib
+
+        bdir = Path(bundle_dir)
+        mpath = bdir / "manifest_mc25.json"
+        self.manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
+        art_name = str(self.manifest.get("artifact", "mc_reg_v1_101.joblib"))
+        bundle = joblib.load(bdir / art_name)
+        self.ridge = bundle["ridge"]
+        self.hgbr = bundle["hgbr"]
+        self.ridge_weight = float(bundle.get("ridge_weight", 0.5))
+        self.hgbr_weight = float(bundle.get("hgbr_weight", 0.5))
+        self.features = list(bundle["features"])
+        self.default_threshold = float(self.manifest.get("default_threshold", 2.5))
+
+    def predict_score(self, feat_df: pd.DataFrame) -> np.ndarray:
+        Xf = feat_df[self.features].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).to_numpy(dtype=np.float32)
+        return self.ridge_weight * self.ridge.predict(Xf) + self.hgbr_weight * self.hgbr.predict(Xf)
 
 
 def compute_puredir_v3_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -674,7 +740,7 @@ def evaluate_optvix_sf_live_signal(
     if merged_df.empty or model is None or len(merged_df) < 30:
         return {"action": "HOLD", "sig": 0, "profile": profile, "trailing_sl_enabled": TRAILING_SL_ENABLED}
 
-    if profile in ("puredir_v3", "lt65_35"):
+    if profile in ("puredir_v3", "lt65_35", "lt65_35_mc25"):
         feat_df = compute_puredir_v3_features(merged_df)
         feat_cols = PUREDIR_V3_FEATURES
     else:
@@ -721,6 +787,12 @@ def evaluate_optvix_sf_live_signal(
         "sig": sig,
         "profile": profile,
         "strategy_name": prof["display_name"],
+        "bar_ts": str(last_row["datetime_ist"].iloc[0]) if "datetime_ist" in last_row else "",
+        "is_stale": bool(
+            "datetime_ist" in last_row
+            and "09:20" <= pd.Timestamp.now(tz="Asia/Kolkata").strftime("%H:%M") <= "15:15"
+            and (pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None) - pd.to_datetime(last_row["datetime_ist"].iloc[0]).tz_localize(None)) > pd.Timedelta(minutes=5)
+        ),
         "p_call": round(float(probs[0, 1]), 4),
         "p_put": round(float(probs[0, 2]), 4),
         "spot_price": round(spot_px, 2),
@@ -832,6 +904,7 @@ def run_optvix_sf_signal_evaluation(daemon: Any, now: datetime, mode_label: str,
             sig_res = evaluate_optvix_sf_live_signal(
                 merged_df, _load_model(profile=profile), profile=profile, depth_snapshot=depth_snap
             )
+            daemon._last_optvix_eval = sig_res
             if sig_res.get("sig", 0) in (1, 2):
                 p_dir = sig_res["p_call"] if sig_res["sig"] == 1 else sig_res["p_put"]
                 _log.info(
@@ -841,3 +914,384 @@ def run_optvix_sf_signal_evaluation(daemon: Any, now: datetime, mode_label: str,
                 on_signal(sig_res, p_dir, depth_snap)
     except Exception as e:
         _log.warning(f"Opt+VIX-SF {mode_label} evaluation error: {e}")
+
+
+def plan_optvix_entry_legs(
+    profile: str,
+    direction: str,
+    spot_price: float,
+    equity: float,
+    available_capital: float,
+    atm_raw_price: float,
+    atm_contract_symbol: str,
+    atm_strike: Optional[float] = None,
+    itm1_raw_price: Optional[float] = None,
+    itm1_contract_symbol: Optional[str] = None,
+    sl_pts: float = 0.0,
+    sizing_mode: Optional[str] = None,
+    max_lots: Optional[int] = None,
+    overflow_itm1_max_lots: Optional[int] = None,
+    slippage_per_side: float = 0.0,
+    min_premium: float = MIN_OPTION_PREMIUM,
+    lot_size: int = NIFTY_LOT_SIZE,
+    freeze_lots: int = NSE_FREEZE_LOTS,
+) -> Dict:
+    """Single-source-of-truth Opt+VIX entry sizing & multi-leg planner (Backtest, Paper & Live).
+
+    Guarantees identical rules across all three engines:
+      1. Minimum option premium floor (`> min_premium`, default ₹2.00)
+      2. Slippage applied BEFORE sizing (`cost_per_lot = eff_entry * lot_size`)
+      3. Profile-driven `cap_XXpct` / `fixed_1` / risk-based lot sizing (`max_lots`)
+      4. Dynamic ITM-1 overflow leg (`ATM - 50` CE / `ATM + 50` PE) when ATM hits `max_lots`
+         and remaining cap budget + cash can buy >= 1 lot of ITM-1.
+    """
+    prof_cfg = MODEL_PROFILES.get(profile, MODEL_PROFILES["lt65_35"])
+    eff_sizing_mode = str(sizing_mode or prof_cfg.get("default_sizing_mode", DEFAULT_SIZING_MODE)).strip().lower()
+    eff_max_lots = int(max_lots if max_lots is not None else prof_cfg.get("default_max_lots", DEFAULT_MAX_LOTS))
+    eff_overflow_max = int(
+        overflow_itm1_max_lots
+        if overflow_itm1_max_lots is not None
+        else prof_cfg.get("overflow_itm1_max_lots", 0)
+    )
+    is_call = str(direction or "").upper() in ("CALL", "CE", "BUY_CE", "BULLISH", "LONG")
+    opt_type = "CE" if is_call else "PE"
+    resolved_atm = float(atm_strike if atm_strike is not None else round(float(spot_price) / 50.0) * 50.0)
+    slip = max(0.0, float(slippage_per_side or 0.0))
+
+    raw_atm = float(atm_raw_price or 0.0)
+    if raw_atm <= float(min_premium):
+        return {
+            "allowed": False,
+            "reason": f"ATM option premium ₹{raw_atm:.2f} <= min floor ₹{min_premium:.2f}",
+            "legs": [],
+            "total_required_margin": 0.0,
+            "total_lots": 0,
+            "total_qty": 0,
+            "sizing_mode": eff_sizing_mode,
+            "max_lots": eff_max_lots,
+            "overflow_itm1_max_lots": eff_overflow_max,
+        }
+
+    eff_entry = round(raw_atm + slip, 2)
+    cost_per_lot = eff_entry * int(lot_size)
+    avail = max(0.0, float(available_capital))
+    eq = max(0.0, float(equity))
+    affordable_lots = int(avail // cost_per_lot) if cost_per_lot > 0 else 0
+    if affordable_lots < 1:
+        return {
+            "allowed": False,
+            "reason": f"Insufficient capital: 1 lot requires ₹{cost_per_lot:,.2f}, available ₹{avail:,.2f}",
+            "legs": [],
+            "total_required_margin": 0.0,
+            "total_lots": 0,
+            "total_qty": 0,
+            "sizing_mode": eff_sizing_mode,
+            "max_lots": eff_max_lots,
+            "overflow_itm1_max_lots": eff_overflow_max,
+        }
+
+    est_opt_sl_pts = max(5.0, 0.50 * float(sl_pts or 0.0))
+    risk_per_lot = est_opt_sl_pts * int(lot_size)
+    cap_frac = parse_cap_pct_sizing_mode(eff_sizing_mode)
+
+    if "7" in eff_sizing_mode and "risk" in eff_sizing_mode:
+        target_lots = max(1, int((eq * 0.07) // risk_per_lot))
+    elif "10" in eff_sizing_mode and "risk" in eff_sizing_mode:
+        target_lots = max(1, int((eq * 0.10) // risk_per_lot))
+    elif "fixed" in eff_sizing_mode:
+        target_lots = 1
+    elif "compounding_7pct" in eff_sizing_mode:
+        target_lots = max(1, int((eq * 0.07) // risk_per_lot))
+    else:
+        _cf = cap_frac if cap_frac is not None else 0.50
+        target_lots = max(1, int((eq * _cf) // cost_per_lot))
+
+    lots = min(eff_max_lots, affordable_lots, target_lots)
+    qty = lots * int(lot_size)
+    n_slices = (lots + int(freeze_lots) - 1) // int(freeze_lots)
+    atm_margin = round(cost_per_lot * lots, 2)
+
+    legs = [
+        {
+            "leg": "ATM",
+            "strike": resolved_atm,
+            "option_type": opt_type,
+            "contract_symbol": str(atm_contract_symbol or ""),
+            "raw_entry": round(raw_atm, 2),
+            "eff_entry": eff_entry,
+            "lots": lots,
+            "qty": qty,
+            "n_slices": n_slices,
+            "cost_per_lot": round(cost_per_lot, 2),
+            "required_margin": atm_margin,
+        }
+    ]
+    total_margin = atm_margin
+    total_lots = lots
+    total_qty = qty
+
+    # Dynamic Overflow Leg: ONLY when ATM hits max_lots AND remaining cap budget can buy >= 1 lot ITM-1
+    if (
+        eff_overflow_max > 0
+        and lots >= eff_max_lots
+        and "fixed" not in eff_sizing_mode
+        and itm1_raw_price is not None
+        and float(itm1_raw_price) > float(min_premium)
+    ):
+        _ov_cf = cap_frac if cap_frac is not None else 0.50
+        budget_rem = (eq * _ov_cf) - atm_margin
+        cash_left = avail - atm_margin
+        if budget_rem > 0 and cash_left > 0:
+            raw_itm = float(itm1_raw_price)
+            eff_itm_entry = round(raw_itm + slip, 2)
+            cpl_itm = eff_itm_entry * int(lot_size)
+            lots_itm = min(eff_overflow_max, int(cash_left // cpl_itm), int(budget_rem // cpl_itm))
+            if lots_itm >= 1:
+                itm_strike = resolved_atm - 50.0 if is_call else resolved_atm + 50.0
+                qty_itm = lots_itm * int(lot_size)
+                ns_itm = (lots_itm + int(freeze_lots) - 1) // int(freeze_lots)
+                itm_margin = round(cpl_itm * lots_itm, 2)
+                legs.append(
+                    {
+                        "leg": "ITM-1_OVERFLOW",
+                        "strike": itm_strike,
+                        "option_type": opt_type,
+                        "contract_symbol": str(itm1_contract_symbol or ""),
+                        "raw_entry": round(raw_itm, 2),
+                        "eff_entry": eff_itm_entry,
+                        "lots": lots_itm,
+                        "qty": qty_itm,
+                        "n_slices": ns_itm,
+                        "cost_per_lot": round(cpl_itm, 2),
+                        "required_margin": itm_margin,
+                    }
+                )
+                total_margin = round(total_margin + itm_margin, 2)
+                total_lots += lots_itm
+                total_qty += qty_itm
+
+    return {
+        "allowed": True,
+        "reason": "OK",
+        "legs": legs,
+        "total_required_margin": total_margin,
+        "total_lots": total_lots,
+        "total_qty": total_qty,
+        "sizing_mode": eff_sizing_mode,
+        "max_lots": eff_max_lots,
+        "overflow_itm1_max_lots": eff_overflow_max,
+    }
+
+
+def is_live_index_enabled(live_daemon) -> bool:
+    """Return True only when Live Trading is actively armed and Index live mode is enabled."""
+    if live_daemon is None:
+        return False
+    mode = str(getattr(live_daemon, "index_live_mode", "Disabled") or "Disabled").strip().lower()
+    armed = bool(getattr(live_daemon, "is_armed", False))
+    return armed and mode in ("automatic", "manual")
+
+
+def sync_paper_balance_to_live(
+    paper_daemon,
+    live_daemon,
+    trigger: str = "manual",
+    min_delta: float = 0.01,
+    refresh_broker: bool = True,
+) -> Dict:
+    """Conditionally sync Paper equity capital to match Live broker balance.
+
+    - When Live Index trading is DISABLED: returns immediately (no broker API call, no balance check).
+    - When Live Index trading is ENABLED: pulls the latest Live balance via `sync_broker_data(force=True)`
+      (when `refresh_broker=True`), computes exact difference vs Paper equity capital, and calls
+      `paper_daemon.adjust_funds(segment="index", action="DEPOSIT"|"WITHDRAW", amount=abs(diff), ...)`.
+    """
+    import logging as _logging
+    _log = _logging.getLogger("optvix_sf_core")
+
+    if paper_daemon is None or not is_live_index_enabled(live_daemon):
+        return {"synced": False, "reason": "LIVE_DISABLED", "trigger": trigger, "delta": 0.0}
+
+    try:
+        if refresh_broker and hasattr(live_daemon, "sync_broker_data"):
+            live_daemon.sync_broker_data(force=True)
+        live_avail = float(
+            getattr(live_daemon, "available_fno", 0.0)
+            or getattr(live_daemon, "equity_available_capital", 0.0)
+            or 0.0
+        )
+        if live_avail <= 0.0:
+            return {"synced": False, "reason": "INVALID_LIVE_BALANCE", "trigger": trigger, "delta": 0.0}
+
+        paper_bal = float(getattr(paper_daemon, "equity_available_capital", 0.0) or 0.0)
+        diff = round(live_avail - paper_bal, 2)
+        if abs(diff) < float(min_delta):
+            return {
+                "synced": True,
+                "adjusted": False,
+                "reason": "ALREADY_ALIGNED",
+                "trigger": trigger,
+                "live_balance": round(live_avail, 2),
+                "paper_balance": round(paper_bal, 2),
+                "delta": 0.0,
+            }
+
+        action = "DEPOSIT" if diff > 0 else "WITHDRAW"
+        res = paper_daemon.adjust_funds(
+            segment="index",
+            action=action,
+            amount=abs(diff),
+            note=f"Auto Live-Sync ({trigger}): live ₹{live_avail:,.2f} vs paper ₹{paper_bal:,.2f}",
+        )
+        _log.info(
+            f"💰 [LIVE->PAPER SYNC | {trigger}] {action} ₹{abs(diff):,.2f} | "
+            f"Paper ₹{paper_bal:,.2f} -> ₹{live_avail:,.2f}"
+        )
+        return {
+            "synced": True,
+            "adjusted": True,
+            "action": action,
+            "trigger": trigger,
+            "live_balance": round(live_avail, 2),
+            "paper_balance_before": round(paper_bal, 2),
+            "delta": diff,
+            "result": res,
+        }
+    except Exception as e:
+        _log.warning(f"Live->Paper balance sync failed ({trigger}): {e}")
+        return {"synced": False, "reason": str(e), "trigger": trigger, "delta": 0.0}
+
+
+def build_optvix_sf_diagnostics(daemon: Any, now: Optional[datetime] = None) -> Dict:
+    """Single-source-of-truth NIFTY UI diagnostics & 7-item checklist for Opt+VIX strategies.
+
+    Replaces the legacy dual_xgboost_macro checklist (10:05 start, RSI/BB/MACD/43%)
+    when an Opt+VIX profile is active across Paper & Live.
+    """
+    from trading_engine.core.trading_calendar import to_ist
+    from trading_engine.core.trading_rules import is_time_in_blocked_intervals, parse_blocked_intervals
+
+    now_dt = now or to_ist()
+    eq_strat = str(getattr(daemon, "equity_strategy", "") or "optvix_lt65_35")
+    profile = resolve_optvix_profile(eq_strat)
+    prof = MODEL_PROFILES.get(profile, MODEL_PROFILES["lt65_35"])
+    thr = float(prof.get("default_threshold", 0.65))
+    thr_pct = f"{int(round(thr * 100))}%"
+    b = prof["barriers"]
+    sizing_mode, max_lots = get_profile_sizing_defaults(eq_strat)
+    ovf_max = get_overflow_itm1_max_lots(eq_strat)
+    skip_exp = bool(prof.get("skip_expiry", False))
+
+    hm_now = now_dt.strftime("%H:%M")
+    raw_slots = getattr(daemon, "equity_blocked_time_slots", None)
+    blocked_intervals = parse_blocked_intervals(raw_slots or [])
+    in_blocked = bool(blocked_intervals and is_time_in_blocked_intervals(hm_now, blocked_intervals))
+    in_window = ("09:20" <= hm_now <= "15:00") and not in_blocked
+
+    last_ev = getattr(daemon, "_last_optvix_eval", None) or {}
+    has_eval = bool(last_ev.get("profile") == profile and ("p_call" in last_ev or last_ev.get("reason") == "SKIP_EXPIRY"))
+
+    # Expiry gate
+    is_exp_blocked = last_ev.get("reason") == "SKIP_EXPIRY"
+    c2_ok = (not skip_exp) or (has_eval and not is_exp_blocked)
+    c2_curr = "Expiry Day (SKIPPED)" if is_exp_blocked else ("Non-Expiry" if has_eval else ("Skip Expiry ON" if skip_exp else "Allowed"))
+
+    # Cooldown gate (5m)
+    cd_until = getattr(daemon, "_optvix_cooldown_until", None)
+    last_nifty_ex = getattr(daemon, "last_nifty_exit_time", None)
+    cd_active = False
+    if cd_until is not None and now_dt < cd_until:
+        cd_active = True
+    elif last_nifty_ex is not None:
+        if (now_dt - last_nifty_ex).total_seconds() < DEFAULT_COOLDOWN_BARS * 60.0:
+            cd_active = True
+    c3_ok = not cd_active
+
+    # Data readiness (includes live staleness guard)
+    is_stale_ev = bool(last_ev.get("is_stale", False))
+    bar_ts_s = str(last_ev.get("bar_ts", "") or "")[-8:-3] if last_ev.get("bar_ts") else ""
+    c4_ok = bool("p_call" in last_ev and "p_put" in last_ev and not is_stale_ev)
+    p_call = float(last_ev.get("p_call", 0.0) or 0.0)
+    p_put = float(last_ev.get("p_put", 0.0) or 0.0)
+    p_best = max(p_call, p_put)
+    p_chop = round(max(0.0, 1.0 - p_call - p_put), 4) if c4_ok else 1.0
+    sig = int(last_ev.get("sig", 0) or 0)
+    c5_ok = sig in (1, 2)
+
+    direction = "CALL" if p_call >= p_put and c4_ok else ("PUT" if c4_ok else "SCANNING")
+    setup_lbl = (
+        f"{prof['display_name']} — {direction}"
+        if c5_ok
+        else (f"{prof['display_name']} — Scanning" if c4_ok else f"{prof['display_name']} — Awaiting Data")
+    )
+
+    ovf_txt = f" + ITM-1 OVF <= {ovf_max}L" if ovf_max > 0 else ""
+    slot_txt = f" (blocked: {raw_slots})" if raw_slots else ""
+    checklist = [
+        {
+            "name": "Market Session Window",
+            "desc": f"Opt+VIX active window (09:20 - 15:00 IST){slot_txt}",
+            "satisfied": in_window,
+            "current": f"{hm_now} IST" + (" [BLOCKED]" if in_blocked else ""),
+            "target": "09:20 - 15:00 IST",
+        },
+        {
+            "name": "Expiry Day Gate",
+            "desc": "Skip 0-DTE expiry sessions when enabled in profile",
+            "satisfied": c2_ok,
+            "current": c2_curr,
+            "target": "Non-Expiry" if skip_exp else "All Days",
+        },
+        {
+            "name": "Post-Exit Cooldown",
+            "desc": f"Minimum {DEFAULT_COOLDOWN_BARS}-minute pause after previous NIFTY exit",
+            "satisfied": c3_ok,
+            "current": "Cooling Down" if cd_active else "Cleared",
+            "target": f">= {DEFAULT_COOLDOWN_BARS}m",
+        },
+        {
+            "name": "Option Chain & VIX Data",
+            "desc": "Real-time NIFTY spot + option chain + India VIX features ready",
+            "satisfied": c4_ok,
+            "current": (f"Ready ({bar_ts_s})" if bar_ts_s else "Ready") if c4_ok else (f"STALE ({last_ev.get('bar_ts','')[:16]})" if is_stale_ev else "Awaiting Eval"),
+            "target": "pcr_oi valid",
+        },
+        {
+            "name": f"{prof['display_name']} Gate",
+            "desc": f"Ensemble directional probability hurdle (>= {thr_pct})",
+            "satisfied": c5_ok,
+            "current": f"CE {p_call*100:.1f}% / PE {p_put*100:.1f}%" if c4_ok else "Awaiting Eval",
+            "target": f">= {thr_pct}",
+        },
+        {
+            "name": "Barriers & Exit Policy",
+            "desc": f"Fixed ATR barriers ({b['t_mult']}x / {b['s_mult']}x atr_5m), horizon {int(b['horizon'])}m, No Trail",
+            "satisfied": True,
+            "current": f"T={last_ev.get('target_pts', '-')} / SL={last_ev.get('sl_pts', '-')}" if c4_ok else "Profile Ready",
+            "target": f"No Trail, {int(b['horizon'])}m max",
+        },
+        {
+            "name": "Sizing & Leg Plan",
+            "desc": f"{sizing_mode}, ATM <= {max_lots}L{ovf_txt}, min prem > ₹{MIN_OPTION_PREMIUM:.2f}",
+            "satisfied": True,
+            "current": f"Equity ₹{float(getattr(daemon, 'equity_available_capital', 0.0) or 0.0):,.0f}",
+            "target": f"{sizing_mode} (ATM {max_lots}L{ovf_txt})",
+        },
+    ]
+
+    sat_count = sum(1 for c in checklist if c.get("satisfied"))
+    return {
+        "score": round(p_best, 4),
+        "prob_pct": f"{p_best*100:.1f}%" if c4_ok else "0.0%",
+        "direction": direction,
+        "setup": setup_lbl,
+        "threshold": thr,
+        "threshold_pct": thr_pct,
+        "p_bull": round(p_call, 4),
+        "p_bear": round(p_put, 4),
+        "p_chop": p_chop,
+        "is_armed_signal": c5_ok and in_window and c2_ok and c3_ok,
+        "checklist": checklist,
+        "checklist_satisfied": sat_count,
+        "checklist_total": len(checklist),
+    }
